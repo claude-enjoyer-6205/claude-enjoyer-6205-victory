@@ -1,0 +1,17 @@
+[package]
+name = "victory-settings"
+description = "The user's settings: settings.cfg, what each maps to, and the in-game menu's state and picture."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
