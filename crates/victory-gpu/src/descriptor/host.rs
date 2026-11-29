@@ -531,6 +531,13 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // waited for before what it names goes.
             unsafe {
                 std::ptr::write_bytes(data, 0x80, 256);
+                // Alpha just under a half (0x7F): a cut-out program (leaves,
+                // foliage cards) discards the stand-in while its texture streams
+                // in, where at 0x80 it drew a solid grey quad (RAZDA4A-XEN
+                // 75333d7). `VICTORY_NEUTRAL_CUTOUT=0`: alpha 0x80 as before.
+                if std::env::var_os("VICTORY_NEUTRAL_CUTOUT").is_none_or(|v| v != "0") {
+                    data.add(3).write(0x7F);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -633,6 +640,29 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
+
+/// (`VICTORY_FLIP_REQUEUE`, default on; `=0` off) A slot whose upload ahead
+/// ran but whose view could not be made at its flip ([`make`] gave `None`,
+/// e.g. the host copy went first), or whose memory went meanwhile, is made
+/// due again for the next texture pass ([`HostHeap::texture_slots_flip`]),
+/// instead of waiting on the neutral texture (or null) until the title next
+/// writes the slot. Costs only a re-check of those slots. Live with
+/// `VICTORY_AB` (diagnostics).
+///
+/// From crossducking/RAZDA4A-XEN 75333d7, descriptor/host.rs
+/// texture_slots_flip (the failed-upload half of theirs we had already:
+/// `texture::ahead::finish` hands such textures back through `remapped`).
+fn flip_requeue() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FLIP_REQUEUE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLIP_REQUEUE").is_none_or(|v| v != "0"))
+}
+
+/// Slots made due again by [`flip_requeue`], since the start.
+pub(crate) static FLIP_REQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Deferred slot flips recorded into an open or not-yet-submitted command
 /// list (`HostHeap::flip`), tracked so a one-shot decoration bake draw can
@@ -799,6 +829,27 @@ pub(crate) enum Rule {
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
 
+/// (`VICTORY_SPANS_PACKED`, default on; `=0` off) Under [`Rule::Start`] a
+/// texture written near another's start replaces it only if their bytes
+/// overlap and one starts inside the other's first `min(HEAD, len)` bytes
+/// ([`Spans::note`]). Before, any texture starting within [`HEAD`] of
+/// another's start replaced it: small textures packed side by side (256 B
+/// aligned `256B_*`/linear ones, 0xa00 apart in an open-world log of
+/// crossducking's) made each other stale, and their slots were made again
+/// and again. Live with `VICTORY_AB` (diagnostics).
+///
+/// From crossducking/RAZDA4A-XEN 75333d7, descriptor/host.rs `Spans::note`
+/// ("The spans the view cannot be there with") and its test. Not measured
+/// here.
+fn spans_packed() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SPANS_PACKED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_PACKED").is_none_or(|v| v != "0"))
+}
+
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
@@ -840,12 +891,23 @@ impl Spans {
             return Vec::new();
         }
         let rule = self.rule;
-        // The spans the view cannot be there with.
+        // The spans the view cannot be there with. (`VICTORY_SPANS_PACKED`)
+        // Under `Rule::Start` two textures clash only if their bytes overlap
+        // and one starts inside the other's head block (`min(HEAD, len)`):
+        // small packed textures placed side by side never evict each other.
+        let packed = spans_packed();
+        let new_head = if packed { HEAD.min(end - start) } else { HEAD };
         let clashing: Vec<u64> = match rule {
             Rule::Start => self
                 .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
+                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(new_head))
+                .filter(|&(&at, &(old_end, _))| {
+                    !packed
+                        || (at < end
+                            && start < old_end
+                            && (at >= start || start < at.saturating_add(HEAD.min(old_end.saturating_sub(at)))))
+                })
+                .map(|(&at, _)| at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
@@ -903,7 +965,10 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        // (A span shorter than `HEAD`: an empty range, not one that begins
+        // past its end.)
+        let head = HEAD.min(end.saturating_sub(start));
+        self.by_start.range(start.saturating_add(head)..end).next().map(|(at, _)| *at)
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -3171,6 +3236,8 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        // (`VICTORY_FLIP_REQUEUE`) Slots looked at again by the next pass.
+        let mut requeue: Vec<u32> = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -3196,10 +3263,17 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    if flip_requeue() {
+                        requeue.push(f.index);
+                    }
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let made = make(&view, self.at(f.index));
+            if made.is_none() && flip_requeue() {
+                requeue.push(f.index);
+            }
+            if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -3229,6 +3303,14 @@ impl HostHeap {
                 } else {
                     flipped += 1;
                 }
+            }
+        }
+        if !requeue.is_empty() {
+            FLIP_REQUEUED.fetch_add(requeue.len() as u64, Relaxed);
+            let frame = crate::frame::current();
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in requeue {
+                textures.changed(slot, frame, frame + 1);
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
@@ -6818,6 +6900,32 @@ mod tests {
         // A draw makes a slot of the second texture: it is one of them.
         assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
+    }
+
+    /// Small textures (`256B_*` / linear, 256-byte aligned) packed side by
+    /// side within 4 KiB of each other do not overlap and never make each
+    /// other stale under `Rule::Start` (`VICTORY_SPANS_PACKED`, on unless
+    /// the variable says 0). From crossducking/RAZDA4A-XEN 75333d7.
+    #[test]
+    fn packed_small_adjacent_textures_do_not_evict_each_other() {
+        if std::env::var_os("VICTORY_SPANS_PACKED").is_some_and(|v| v == "0") {
+            return;
+        }
+        let mut spans = Spans::default();
+        let base = 0x5_5589_7200u64;
+        for i in 0..8u64 {
+            let start = base + i * 0xa00;
+            assert!(spans.note(100 + i as u32, start, start + 0xa00, true).is_empty());
+        }
+        let tiny = 0x6_4308_cb00u64;
+        for i in 0..16u64 {
+            let start = tiny + i * 0x100;
+            assert!(spans.note(200 + i as u32, start, start + 0x100, true).is_empty());
+        }
+        assert_eq!(spans.by_slot.len(), 24);
+        // One tiny texture replaced at its start with another size: only it.
+        assert_eq!(spans.note(300, tiny + 0x300, tiny + 0x380, true), [203]);
+        assert_eq!(spans.by_slot.len(), 24);
     }
 
     /// A texture written where another starts replaces it: at the same

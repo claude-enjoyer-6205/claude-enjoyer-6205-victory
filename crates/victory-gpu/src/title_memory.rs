@@ -86,6 +86,12 @@ impl TitleMemory for Copies {
     }
 
     fn place(&self, start: u64, len: u64, window: bool, own: bool) -> Option<Placed> {
+        // Driver-mapped unified memory (`VICTORY_UNIFIED=1`, `crate::um`)
+        // first, as VIctory-xmem's `shadow.rs` asks it: the title's memory
+        // is the driver's own there, big or not.
+        if let Some(placed) = crate::um::place_for(start, len, window) {
+            return Some(placed);
+        }
         // Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`) first, big or not.
         if let Some(placed) = crate::port::place_for(start, len, window) {
             return Some(placed);

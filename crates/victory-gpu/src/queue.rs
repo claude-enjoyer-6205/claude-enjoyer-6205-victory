@@ -1060,6 +1060,9 @@ extern "system" fn present(
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
+        // (`VICTORY_AB` in a release build: the phases' clock, no handler.)
+        #[cfg(not(feature = "diagnostics"))]
+        crate::ab::presented(|_, _, _| {});
         return S_OK;
     }
     #[cfg(windows)]
@@ -1112,6 +1115,8 @@ extern "system" fn present(
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    crate::ab::presented(|_, _, _| {});
     S_OK
 }
 
@@ -1123,6 +1128,16 @@ fn frame_ends() {
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
+        }
+        if switch == "VICTORY_SUBMIT_CORE" && was != will {
+            crate::cores::submit_core_switched(will);
+        }
+        if switch == "VICTORY_CCD" && was != will {
+            crate::cores::ccd_switched(will);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if switch == crate::memcmp::SWITCH && was != will {
+            crate::memcmp::switched(will);
         }
     });
 }

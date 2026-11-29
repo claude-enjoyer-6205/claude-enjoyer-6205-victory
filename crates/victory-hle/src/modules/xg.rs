@@ -55,9 +55,23 @@ const TEXTURE_3D: u32 = 4;
 /// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
 /// than every copy we could check. Revisit if streamed textures come out
 /// scrambled.
+///
+/// (`VICTORY_LAYOUT_64KB`, default on; `=0` off) A description that already
+/// asks for D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE (2) gets SW_64KB_D,
+/// and one asking for _64KB_STANDARD_SWIZZLE (3) SW_64KB_S, as the GPU side
+/// lays those out (`victory_gpu::resource::texture_layout`). From
+/// crossducking/RAZDA4A-XEN 75333d7 (layout 2; 3 added to match).
 fn suggested(desc: &ResourceDesc) -> Swizzle {
+    const LAYOUT_64KB_UNDEFINED: u32 = 2;
+    const LAYOUT_64KB_STANDARD: u32 = 3;
+    static LAYOUT_64KB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let layout_64kb = *LAYOUT_64KB.get_or_init(|| std::env::var_os("VICTORY_LAYOUT_64KB").is_none_or(|v| v != "0"));
     if desc.dimension == TEXTURE_1D {
         Swizzle::LINEAR
+    } else if layout_64kb && desc.layout == LAYOUT_64KB_UNDEFINED {
+        Swizzle::SW_64KB_D
+    } else if layout_64kb && desc.layout == LAYOUT_64KB_STANDARD {
+        Swizzle::SW_64KB_S
     } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
         Swizzle::SW_64KB_Z_X
     } else if desc.flags & ALLOW_RENDER_TARGET != 0 {

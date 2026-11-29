@@ -82,11 +82,11 @@ fn reflect_screen() -> bool {
 /// The most [`Role::ReflectedScreen`] holds, as a multiple of the light
 /// around (`VICTORY_AMBIENT_REFLECT_SCREEN`, 0.5 as Whiplash has it).
 fn reflect_screen_most() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_REFLECT_SCREEN").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.5)
-    })
+    // (A setting, `reflect_floor_hold`: read again when it changes in a running title.)
+    static SET: victory_settings::Cached = victory_settings::Cached::new();
+    f32::from_bits(SET.get("VICTORY_AMBIENT_REFLECT_SCREEN", |v| {
+        u64::from(v.unwrap_or_default().trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.5).to_bits())
+    }) as u32)
 }
 
 /// The program's part in this, by its name in the container.
@@ -169,11 +169,80 @@ fn set() -> Set {
     }
 }
 
-/// Whether the stand-in is on: set, and the title's rays find nothing (the
-/// builder off, or every node test a miss, `VICTORY_RT_MISS=1`: the night
-/// sky needs the builder's structures, and its rays still find nothing).
-pub(crate) fn on() -> bool {
-    set() != Set::Off && (!crate::pipeline::builder_runs() || victory_shader::emit::rt_miss())
+/// Whether the stand-in's pass for a program of `role` runs: set, and the
+/// title's rays find nothing.
+///
+/// The raise of the indirect light runs only while the structure builder is
+/// off. With the builder on and every node test a miss (`VICTORY_RT_MISS`,
+/// the night sky's setting) the title's own probes take the sky's light and
+/// light the scene by its lamps and the hour; a constant raise over that
+/// flattened the night into one brown level (no lamp glow, no shadow; seen
+/// side by side at the test scene). The reflection holds only clamp glare,
+/// so they run with the builder on too while every ray misses, and with
+/// them the keeping of the light around they are bounded by.
+pub(crate) fn on_for(role: Role) -> bool {
+    if set() == Set::Off {
+        return false;
+    }
+    let held = holds_with_rt() && victory_shader::emit::rt_miss() && reflect() > 0.0;
+    on_when(role, crate::pipeline::builder_runs(), with_rt() != 0, held)
+}
+
+/// [`on_for`] with the switches given: `builder`, the structure builder runs;
+/// `raised`, the diffuse raise runs with it (`VICTORY_AMBIENT_WITH_RT`);
+/// `held`, the reflection holds do (every ray a miss, a multiple set,
+/// `VICTORY_REFLECT_WITH_RT`).
+fn on_when(role: Role, builder: bool, raised: bool, held: bool) -> bool {
+    if !builder {
+        return true;
+    }
+    match role {
+        Role::Resolve => raised,
+        // Read only, into cells of ours. The holds do nothing until a frame's
+        // light was kept ([`KEPT`]): since 32b16d2c the keeping stopped with
+        // the builder on and the holds with it, without a word, so indoors
+        // every glossy floor and pane of glass wore the open sky again
+        // (2026-11-28: white specks on tiles, a blue-green star of bloom on a
+        // glass table; no "held" line in thirty logs with the builder on).
+        Role::Radiance => raised || held,
+        Role::Air => false,
+        Role::Reflected | Role::ReflectedAlpha | Role::ReflectedScreen => held,
+    }
+}
+
+/// `VICTORY_REFLECT_WITH_RT` (the `reflect_with_rt` setting, live; on): the
+/// reflection holds, and the keeping of the light around they need, run with
+/// the structure builder on while every ray is a miss. Off: reflections are
+/// the title's own there (the open sky's light indoors), to compare.
+fn holds_with_rt() -> bool {
+    static ON: victory_settings::Cached = victory_settings::Cached::new();
+    ON.get("VICTORY_REFLECT_WITH_RT", |v| u64::from(!matches!(v.map(str::trim), Some("0" | "off" | "false" | "no")))) == 1
+}
+
+/// `VICTORY_AMBIENT_WITH_RT` (the `ambient_with_rt` setting, live; on): the
+/// raise of the diffuse light (`Role::Resolve` only) runs with the structure
+/// builder on too. With every ray a miss the title's probes light outdoors by
+/// the sky and its lamps, but indoors people and props were left near black
+/// (2026-11-28, a shop at night; a silhouette in the first house). 0: off.
+/// 1: the title's light is raised to `ambient_level` times the light around
+/// where it is less. 2 (`constant`, to compare): the constant in its place,
+/// as it was at first; that is far more than a night's light in the title's
+/// measure, so its exposure fell and the night sky, the water that mirrors it
+/// and the lamps' glow went black, the rest one flat level.
+/// Only the diffuse resolve: with the radiance and air raises too, bright
+/// surfaces indoors bloomed into a blue-green glare (the same evening, a
+/// kitchen).
+fn with_rt() -> u8 {
+    static ON: victory_settings::Cached = victory_settings::Cached::new();
+    ON.get("VICTORY_AMBIENT_WITH_RT", |v| u64::from(parse_with_rt(v))) as u8
+}
+
+fn parse_with_rt(set: Option<&str>) -> u8 {
+    match set.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => 0,
+        Some("constant") => 2,
+        _ => 1,
+    }
 }
 
 /// Which light the title left counts as none besides the magenta the raise
@@ -216,13 +285,17 @@ fn air() -> f32 {
 /// constant, here to the slow mean of what the room sends out, which is kept
 /// whichever way `VICTORY_AMBIENT` is set).
 fn reflect() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        match std::env::var("VICTORY_AMBIENT_REFLECT") {
-            Ok(set) => set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0),
-            Err(_) => 2.0,
-        }
-    })
+    // (A setting, `reflect_hold`: read again when it changes in a running title.
+    // Whether the holds run at all is decided as programs are made, so a 0 set
+    // while the title runs leaves them running at the smallest multiple.)
+    static SET: victory_settings::Cached = victory_settings::Cached::new();
+    f32::from_bits(SET.get("VICTORY_AMBIENT_REFLECT", |v| {
+        let multiple = match v {
+            Some(set) => set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+            None => 2.0,
+        };
+        u64::from(multiple.to_bits())
+    }) as u32)
 }
 
 /// Whether the see-through surfaces' reflections are held too
@@ -329,7 +402,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float rays;
     float jump; float fresh; float dt;
 };
 Texture2D<float> depth : register(t0);
@@ -583,6 +656,25 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
+        // `rays` (the structure builder runs, every ray a miss): the title's
+        // probes hold the sky's and the lamps' light then, and its exposure
+        // follows them. A level of ours in their place, or over them where
+        // it is the greater, is hundreds of times a night's light: the
+        // exposure fell to it, and the sky, its water and every lamp's glow
+        // went black (2026-11-28). So the floor is `constant` times the
+        // light around instead (the slow mean of what the visible surfaces
+        // send out, the title's own measure), and only where the title's
+        // light is less: indoors, where no ray brings any.
+        if (rays > 0.5) {
+            float4 around = cells[CELLS];
+            if (around.a <= 0.0) return;
+            float3 own = unpack(light[p]);
+            if (own.g < 0.5 * min(own.r, own.b) && max(own.r, own.b) > 0.02) own = 0.0;
+#ifdef MAGENTA_FILTER
+            if (is_garbage(own)) own = 0.0;
+#endif
+            found = max(own, around.rgb * constant * open);
+        }
         light[p] = pack(found);
         return;
     }
@@ -880,6 +972,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         _ => air(),
     }
     .to_bits();
+    // (The floor by the light around, not the constant itself, with the
+    // builder on; `VICTORY_AMBIENT_WITH_RT=constant`: the constant, to compare.)
+    words[11] = f32::from(u8::from(crate::pipeline::builder_runs() && with_rt() == 1)).to_bits();
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (dt / 1000.0).to_bits();
@@ -937,6 +1032,29 @@ mod tests {
         assert_eq!(parse("estimate:0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    /// With the structure builder on the holds run only with the keeping
+    /// they read, and the keeping with them.
+    #[test]
+    fn holds_keep_their_light_with_the_builder() {
+        use Role::*;
+        for role in [Resolve, Radiance, Air, Reflected, ReflectedAlpha, ReflectedScreen] {
+            assert!(on_when(role, false, false, false), "{role:?} without the builder");
+            assert!(!on_when(role, true, false, false), "{role:?} with it and nothing else");
+            assert_eq!(on_when(role, true, false, true), role.holds() || role == Radiance, "{role:?} held");
+            assert_eq!(on_when(role, true, true, false), matches!(role, Resolve | Radiance), "{role:?} raised");
+        }
+    }
+
+    #[test]
+    fn with_rt_by_value() {
+        assert_eq!(parse_with_rt(None), 1);
+        assert_eq!(parse_with_rt(Some(" on ")), 1);
+        assert_eq!(parse_with_rt(Some("1")), 1);
+        assert_eq!(parse_with_rt(Some("off")), 0);
+        assert_eq!(parse_with_rt(Some("0")), 0);
+        assert_eq!(parse_with_rt(Some("constant")), 2);
     }
 
     #[test]

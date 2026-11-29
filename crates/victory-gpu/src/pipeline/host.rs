@@ -618,6 +618,9 @@ impl HostPipeline {
                 return None;
             }
         };
+        // (`VICTORY_SAMPLERS_MADE`) Whether it has static samplers
+        // (`library::with_static_samplers`).
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1407,8 +1410,8 @@ mod tests {
             // Replay onto a second host list, exercising `State::replay`.
             let list = host.new_list().unwrap();
             state.replay(&list);
-            let rtv = host.rtv(Some(&color), None);
-            let dsv = host.dsv(&depth, None);
+            let (rtv_view, dsv_view) = (host.rtv(Some(&color), None), host.dsv(&depth, None));
+            let (rtv, dsv) = (rtv_view.handle, dsv_view.handle);
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,

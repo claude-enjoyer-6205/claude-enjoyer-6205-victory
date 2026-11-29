@@ -79,6 +79,11 @@ pub(super) trait Work: Send {
     fn help(_: &Self::Ask) -> bool {
         false
     }
+    /// The line stands at these folded ones and is about to wait: whether
+    /// one of them is free to go by now (it looks again at once then).
+    fn stands_at(_: &[Self::Ask]) -> bool {
+        false
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -293,9 +298,13 @@ impl<W: Work> Lane<W> {
                             let asks = Self::folded_heads(&state);
                             drop(state);
                             let helped = asks.iter().any(|ask| W::help(ask));
+                            let moved = !helped && W::stands_at(&asks);
                             state = self.lock();
                             if helped {
                                 continue;
+                            }
+                            if moved {
+                                break;
                             }
                         }
                         // It stands at something the CPU may write without
@@ -587,6 +596,13 @@ impl Work for Job {
         }
     }
 
+    fn stands_at(asks: &[Ask]) -> bool {
+        crate::list::thin::line_stands_at(asks.iter().filter_map(|ask| match ask {
+            Ask::Lists(recordings) => Some(&recordings[..]),
+            _ => None,
+        }))
+    }
+
     fn mark_now() -> u64 {
         if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
     }
@@ -863,7 +879,7 @@ fn started() -> bool {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            crate::cores::keep_on_fast_cores("victory-submit");
+            crate::cores::keep_submitting("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {

@@ -29,7 +29,7 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
@@ -203,6 +203,9 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// The next number of a batch whose numbers are taken without the lock
+    /// ([`State::atomic`]).
+    next: AtomicUsize,
 }
 
 struct State {
@@ -210,6 +213,9 @@ struct State {
     work: Option<Work>,
     next: usize,
     count: usize,
+    /// Whether the batch's numbers are taken from [`Pool::next`] without
+    /// the lock ([`atomic_on`]).
+    atomic: bool,
     /// Helpers inside a call.
     running: usize,
     panicked: bool,
@@ -229,11 +235,12 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, next: 0, count: 0, atomic: false, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            next: AtomicUsize::new(0),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -252,6 +259,39 @@ impl Pool {
     fn help(&self) {
         let mut state = self.state();
         loop {
+            if let Some(work) = state.work
+                && state.atomic
+            {
+                // Entered while numbers are left (looked at under the lock,
+                // so that `each` cannot have begun another batch since);
+                // taken without it until none is.
+                let count = state.count;
+                if self.next.load(Ordering::Relaxed) < count {
+                    state.running += 1;
+                    drop(state);
+                    let mut panicked = false;
+                    loop {
+                        let i = self.next.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            break;
+                        }
+                        let working = crate::timeline::span("a landing's job");
+                        // SAFETY: counted in `running`, so `each` has not returned.
+                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+                        working.end();
+                        panicked |= ran.is_err();
+                    }
+                    state = self.state();
+                    state.running -= 1;
+                    state.panicked |= panicked;
+                    if state.running == 0 {
+                        self.idle.notify_all();
+                    }
+                    continue;
+                }
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             let Some((work, i)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -274,6 +314,11 @@ impl Pool {
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.each_as(count, f, atomic_on());
+    }
+
+    /// [`Pool::each`], the numbers taken without the lock or not.
+    fn each_as(&self, count: usize, f: &(dyn Fn(usize) + Sync), atomic: bool) {
         if count < 2 || self.threads < 2 {
             (0..count).for_each(f);
             return;
@@ -283,8 +328,11 @@ impl Pool {
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
+        // (No helper is inside a batch: the last one's `each` waited for
+        // that, and a helper enters one only under the lock, with `work` set.)
+        self.next.store(0, Ordering::Relaxed);
         let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        (state.work, state.next, state.count, state.atomic, state.panicked) = (Some(work), 0, count, atomic, false);
         drop(state);
         if count > self.threads {
             self.more.notify_all();
@@ -292,14 +340,28 @@ impl Pool {
             (1..count).for_each(|_| self.more.notify_one());
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if atomic {
+                loop {
+                    let i = self.next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    f(i);
+                }
+                return;
+            }
             loop {
                 let Some((_, i)) = take(&mut self.state()) else { break };
                 f(i);
             }
         }));
         let mut state = self.state();
-        // (After a panic here: nothing more is begun.)
+        // (After a panic here: nothing more is begun, but for numbers a
+        // helper takes without the lock.)
         state.work = None;
+        if atomic {
+            self.next.store(count, Ordering::Relaxed);
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -310,6 +372,20 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
+}
+
+/// Whether the pools' threads take the numbers of a batch from one atomic
+/// counter, without the pool's lock, instead of taking the lock twice for
+/// each number (`VICTORY_LAND_ATOMIC`, on unless `0`; `VICTORY_AB` turns it
+/// on and off while the title runs, read once for each batch).
+///
+/// From crossducking/RAZDA4A-XEN dev 4b16c62 (land.rs). Every number is
+/// still called once, and `each` still returns only when no helper is
+/// inside a call (`the_pool_calls_every_number_once`, both ways and mixed).
+/// Unlike theirs, a job that panics does not stop the others (as without
+/// the switch). Not measured here.
+fn atomic_on() -> bool {
+    crate::toggled!("VICTORY_LAND_ATOMIC")
 }
 
 /// The next number of the batch, if there is one.
@@ -339,6 +415,21 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// [`Pool::each`] on threads kept for a submission's write-watch askings
+/// (`VICTORY_ASK_SPREAD`; `VICTORY_ASK_THREADS`, 4 with the caller). A pool
+/// of their own, not [`each_under`]'s as upstream: the asking thread holds
+/// every page ([`crate::watch`]'s `Asking::hold_all`) while it waits for the
+/// pool, and a job of another pool's batch that asked about pages itself
+/// would wait for it in turn.
+pub(crate) fn each_ask(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("VICTORY_ASK_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize);
+        Pool::new("victory-asks", threads.clamp(1, 16))
+    })
+    .each(count, f);
+}
+
 /// [`Pool::each`] on threads kept for the descriptor slots of the steps done
 /// on the card, made beside the submission (`VICTORY_CARD_STEPS_BESIDE`;
 /// `VICTORY_BESIDE_THREADS`, 4 with the caller, which is a thread of its
@@ -359,12 +450,36 @@ pub(crate) fn each_beside(count: usize, f: &(dyn Fn(usize) + Sync)) {
 /// wait for the first, lists for the second, and each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
+    // The heaps' records on more threads ([`records_wide`]): threads of
+    // their own, there only once the switch was on.
+    if records && records_wide() {
+        static WIDE: OnceLock<&'static Pool> = OnceLock::new();
+        return WIDE
+            .get_or_init(|| {
+                let threads = std::env::var("VICTORY_RECORDS_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12usize);
+                Pool::new("victory-records-wide", threads.clamp(1, 16))
+            })
+            .each(count, f);
+    }
     POOLS[usize::from(records)]
         .get_or_init(|| {
             let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
+}
+
+/// Whether a round of the heaps' records (`crate::descriptor::sync_heaps`)
+/// shares its work among more threads, in smaller jobs
+/// (`VICTORY_RECORDS_WIDE=1`, off by default; live in an A/B):
+/// `VICTORY_RECORDS_WIDE_THREADS` (12, with the round's own) in place of 6.
+///
+/// Why: the submitting thread waits for a round at the end of each
+/// preparing, 7 to 8 ms a frame (`heaps` on the phase line) for eight
+/// rounds of 2.5 ms, half of each making the views of some 2,200 records on
+/// six threads.
+pub(crate) fn records_wide() -> bool {
+    crate::opted_live!("VICTORY_RECORDS_WIDE")
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.

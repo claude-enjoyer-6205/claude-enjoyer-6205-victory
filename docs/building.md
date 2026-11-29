@@ -52,6 +52,19 @@ XWIN_ACCEPT_LICENSE=1 cargo xwin build --release -p victory --target x86_64-pc-w
 The package names above are Fedora's and may differ elsewhere. The first
 build downloads the SDK and takes a while.
 
+## The LTO build (opt-in)
+
+```sh
+cargo xwin build --profile release-lto -p victory --target x86_64-pc-windows-msvc
+```
+
+Fat LTO and one codegen unit, in a folder of its own
+(`target/.../release-lto`). It takes several times as long to build.
+Another fork measured a small gain from it on an NVIDIA card; it was not
+measured here, and the plain release build is what every figure in these
+docs was made with. `VICTORY_BUILD_PROFILE=release-lto tools/linux/play.sh`
+builds and runs it.
+
 ## The diagnostics build
 
 ```sh

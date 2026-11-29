@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod alloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -26,7 +28,15 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod cullstat;
+
+/// Where the title's main image is mapped (set by the HLE; 0 before): the
+/// diagnostics read title globals by their image offsets.
+pub static TITLE_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(windows)]
+mod lodknob;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -108,7 +118,8 @@ pub mod signature;
 mod switch;
 #[cfg(windows)]
 mod table_cache;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod ab;
 #[cfg(windows)]
 mod tdr;
@@ -127,6 +138,12 @@ mod watch;
 mod wc;
 #[cfg(windows)]
 mod texback;
+/// `memcmp` of our own for the whole program (`VICTORY_MEMCMP_SSE2=1`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod memcmp;
+/// Driver-mapped unified memory (`VICTORY_UNIFIED=1` or `auto`; from VIctory-xmem).
+#[cfg(windows)]
+pub mod um;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -159,7 +176,7 @@ pub use inplace::arena::{ArenaCount, arena_count, arena_reserved, arena_wanted};
 #[cfg(windows)]
 pub use inplace::{
     inplace_probe_on, title_memory_family, title_memory_family_gone, title_memory_freeing, title_memory_section, title_memory_section_gone,
-    title_memory_view,
+    title_memory_section_window, title_memory_view,
 };
 #[cfg(windows)]
 pub use wc::title_memory_write_combined;

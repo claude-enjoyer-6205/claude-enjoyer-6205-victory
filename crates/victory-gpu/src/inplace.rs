@@ -285,6 +285,14 @@ pub(crate) mod uma {
         *LEVEL.get_or_init(|| {
             let asked = std::env::var("VICTORY_UMA").ok();
             let level = match asked.as_deref().map(str::trim) {
+                // Driver-mapped unified memory (`VICTORY_UNIFIED=1`/`auto`,
+                // `crate::um`) passed its probe: it places the same memory, so
+                // the page pool's auto mode stands back. (`um::load` reads
+                // `VICTORY_UMA` itself, never this, so no loop.)
+                None | Some("" | "auto") if crate::um::asked() != crate::um::Asked::Off && crate::um::on() => {
+                    tracing::info!("unified memory (VICTORY_UMA) auto: off, driver-mapped unified memory (VICTORY_UNIFIED) is on");
+                    0
+                }
                 None | Some("" | "auto") => {
                     let shim = super::shim::counts().is_some();
                     tracing::info!(shim, "unified memory (VICTORY_UMA) auto: {}", if shim { "on, level 2" } else { "off, no uma shim in this process" });
@@ -753,6 +761,9 @@ struct Views {
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
+    /// Sections whose `whole` view the runtime lent
+    /// ([`title_memory_section_window`]): not unmapped here.
+    lent: Vec<usize>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -763,6 +774,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
+    lent: Vec::new(),
 });
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -781,10 +793,24 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
+    v.lent.retain(|s| *s != section);
     v.sections.push((section, bytes, committed));
     drop(v);
     uma::forget(section);
     pages::section_gone(section);
+}
+
+/// The runtime's own view of the whole of `section` at `base` (unified
+/// memory, `crate::um`: the pool's window, a Vulkan mapping): [`beside`]
+/// uses it rather than mapping one, and it is not unmapped here when the
+/// section goes. From VIctory-xmem `inplace.rs`.
+pub fn title_memory_section_window(section: usize, base: usize) {
+    let mut v = views_mut();
+    v.whole.retain(|w| w.0 != section);
+    v.whole.push((section, base));
+    if !v.lent.contains(&section) {
+        v.lent.push(section);
+    }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -795,7 +821,11 @@ pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+        let whole = at.map(|i| v.whole.swap_remove(i).1);
+        // A view lent by the runtime (`title_memory_section_window`) is not
+        // ours to unmap.
+        let lent = v.lent.iter().position(|s| *s == section).map(|i| v.lent.swap_remove(i)).is_some();
+        if lent { None } else { whole }
     };
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section

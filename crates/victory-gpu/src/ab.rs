@@ -5,6 +5,12 @@
 //! come one after another, again and again. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
 //! named here does not go by its own variable any more.
+//!
+//! Compiled in release builds too, where the phases' clock runs without a
+//! change handler (after zocram4cc/victory-linux-perf b184defc1): there only
+//! the switches read with `opted_live!` change (`VICTORY_ASK_ONE_WAVE`,
+//! `VICTORY_SWEEP_THREAD`, `VICTORY_REFRESH_LEAN`); the others are read under
+//! the diagnostics feature and keep going by their own variables.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -69,6 +75,10 @@ fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
 /// phase begins, before any switch changes, with what `switch` is and what it
 /// will be.
 pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
+    // (Every present comes here: the title's LOD globals follow their
+    // settings and tests.)
+    #[cfg(windows)]
+    crate::lodknob::frame();
     let Some(asked) = asked() else {
         return;
     };

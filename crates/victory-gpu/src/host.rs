@@ -73,8 +73,85 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 }
 
 /// Render target views live only until their command is recorded, so a
-/// ring of host descriptors is enough.
+/// ring of host descriptors is enough (without [`cpu_views_held`]: with
+/// more than this many made on all threads between one view's making and
+/// its recording, the ring came round onto it).
 const RTV_RING: u32 = 1024;
+
+/// Whether render target and depth views are slots held until the view is
+/// dropped, behind its recording, instead of the next slot of a ring that
+/// every thread goes round (`VICTORY_CPU_VIEWS_HELD`, on unless `0`;
+/// `VICTORY_AB` turns it on and off while the title runs: the two have
+/// heaps of their own).
+///
+/// Upstream #2844, from crossducking/RAZDA4A-XEN dev 7e9c3b9 (host.rs,
+/// `CpuViews`). A slot costs a lock to take and one to give back; when all
+/// are held a heap of one is made for the view. Not measured here.
+fn cpu_views_held() -> bool {
+    crate::toggled!("VICTORY_CPU_VIEWS_HELD")
+}
+
+/// Render target or depth view slots of a CPU-only heap, each held by a
+/// [`CpuView`] until it is dropped ([`cpu_views_held`]).
+struct CpuViews {
+    _heap: ID3D12DescriptorHeap,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    start: usize,
+    stride: usize,
+    free: Mutex<Vec<u32>>,
+}
+
+impl CpuViews {
+    fn heap(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE, count: u32) -> windows::core::Result<ID3D12DescriptorHeap> {
+        // SAFETY: a plain description of a CPU-only heap.
+        unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, ..Default::default() }) }
+    }
+
+    fn new(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE) -> windows::core::Result<CpuViews> {
+        let heap = Self::heap(device, kind, RTV_RING)?;
+        // SAFETY: a live device and its heap.
+        let (start, stride) =
+            unsafe { (heap.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(kind) as usize) };
+        Ok(CpuViews { _heap: heap, kind, start, stride, free: Mutex::new((0..RTV_RING).rev().collect()) })
+    }
+
+    fn take(&self, device: &ID3D12Device) -> Option<CpuView<'_>> {
+        if let Some(slot) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + slot as usize * self.stride };
+            return Some(CpuView { handle, held: Held::Slot(self, slot) });
+        }
+        let heap = Self::heap(device, self.kind, 1)
+            .inspect_err(|error| tracing::warn!(kind = self.kind.0, %error, "no CPU view slot"))
+            .ok()?;
+        // SAFETY: a live heap, kept in the view.
+        let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        Some(CpuView { handle, held: Held::Own(heap) })
+    }
+}
+
+enum Held<'a> {
+    /// A slot of the ring: nothing to give back.
+    Ring,
+    Slot(&'a CpuViews, u32),
+    /// A heap of its own, all slots being held.
+    Own(#[allow(dead_code)] ID3D12DescriptorHeap),
+}
+
+/// A render target or depth view ([`Host::rtv`], [`Host::dsv`]): its
+/// handle is good while this lives; drop it behind the command that uses
+/// it is recorded.
+pub(crate) struct CpuView<'a> {
+    pub(crate) handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    held: Held<'a>,
+}
+
+impl Drop for CpuView<'_> {
+    fn drop(&mut self) {
+        if let Held::Slot(views, slot) = self.held {
+            views.free.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+        }
+    }
+}
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -89,6 +166,9 @@ pub(crate) struct Host {
     dsvs: ID3D12DescriptorHeap,
     dsv_size: u32,
     next_dsv: AtomicU32,
+    /// Render target and depth view slots held while used ([`cpu_views_held`]).
+    held_rtvs: CpuViews,
+    held_dsvs: CpuViews,
     /// With `VICTORY_D3D12_DEBUG` set (diagnostics builds): the debug
     /// layer's messages.
     messages: Option<ID3D12InfoQueue>,
@@ -501,6 +581,129 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether, with the present sent ahead ([`late_free_present`]), the sweep
+/// that is due every second and a half runs with flights in the air instead
+/// of the submission waiting for all of them first (`VICTORY_SWEEP_ASYNC=1`;
+/// off by default; `VICTORY_AB` turns it on and off while the title runs).
+///
+/// Not their asynchronous sweep (crossducking/RAZDA4A-XEN dev d16ca9a,
+/// host.rs `schedule_sweep_async`, a thread of its own, no wait): ours stays
+/// on the submitting thread, at the same place, before the submission
+/// counts as started, because every pass it calls says it is called by
+/// the thread that submits, before a submission starts, and its tables and
+/// the submission's preparation were not made to be changed under each
+/// other. Only the wait for the flights (the "nothing in the air" rule)
+/// goes, on these grounds:
+/// - what a pass lets go of is held by nothing else: a list not yet reset,
+///   and so every flight in the air, holds what it names (strong counts,
+///   `HostList::keep`), and a descriptor slot holds what it views (COM
+///   counts): what flights use is not idle;
+/// - what is let go is retired, not dropped: [`retire`] numbers it with the
+///   newest submission begun (plus those queued), so it is dropped only
+///   after every flight in the air has finished, and the bury lag more;
+/// - the diagnostics' look at rest (`upcheck::at_rest`) is left out there.
+/// What it would get wrong: anything that names a host copy, staging
+/// buffer or host texture of a flight by address alone, without holding
+/// it, as no list does that we know of. Not measured here.
+fn sweep_in_flight() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SWEEP_ASYNC") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SWEEP_ASYNC"))
+}
+
+/// Whether the sweep runs on a thread of its own (`victory-sweep`, below
+/// normal priority), asked for at most every second and a half, and no
+/// submission waits for the flights in the air for its sake
+/// (`VICTORY_SWEEP_THREAD=1`; off by default; `VICTORY_AB` turns it on and
+/// off while the title runs, in release builds too).
+///
+/// From zocram4cc/victory-linux-perf afc584092, where it is called
+/// `VICTORY_SWEEP_ASYNC` (after crossducking/RAZDA4A-XEN d16ca9a7d). They
+/// measured -0.8 ms mean and -9.0 ms of the worst frame of a second (the
+/// 9-11 ms the submitting thread stood settling flights and sweeping).
+///
+/// Not our [`sweep_in_flight`] (`VICTORY_SWEEP_ASYNC` here), which only drops
+/// the wait for the flights and leaves the sweep on the submitting thread,
+/// with the present sent ahead: this one takes the sweep's own time off
+/// that thread as well, with flights or without, sent ahead or not. With
+/// both set this one stands.
+///
+/// What keeps it right is what [`sweep_in_flight`] says, and that no pass
+/// needs the submitting thread to stand still:
+/// - each pass looks and takes out under its table's lock (the windows',
+///   the buffers', the staging buffers', each texture's own), where the
+///   threads that record lists, and the submission's preparation, get what
+///   they then hold: taken out is only what nothing holds at that moment
+///   (strong counts: no list not yet reset, so no flight; COM counts: no
+///   descriptor slot), and nothing can come to hold it afterwards;
+/// - copies and textures let go are retired ([`retire`]), dropped after
+///   every submission begun or queued by then has finished; a submission
+///   that begins meanwhile cannot name them, they are in no table;
+/// - a host texture handed out without being held (`crate::resource`'s
+///   `host_resource`) is kept by its idle time (a second and four frames at
+///   the least), as beside the list threads;
+/// - spare scratch, blocks and staging let go here were given back by lists
+///   reset after their submissions ran;
+/// - the passes run one at a time here too (the thread is one, and the
+///   submitting thread sweeps only while this one does not).
+/// The looks made with nothing in the air (`VICTORY_UPCOPY_CHECK`,
+/// `VICTORY_UNIFIED_CHECK`) and the in-place probe, which the sweep starts
+/// on its caller's thread (`VICTORY_INPLACE_PROBE`), keep the old way.
+/// Off unless `VICTORY_SWEEP_THREAD=1`. Its first A/B (-4.1 ms) was a 60 s cycle of the
+/// scene lining up with 15 s phases; with the heavy seconds left out and on/off paired
+/// within each cycle it measured +0.4 ms median, +1.0 mean (2026-11-28), so it is back off.
+fn sweep_thread() -> bool {
+    crate::opted_live!("VICTORY_SWEEP_THREAD")
+        && !upcheck::on()
+        && crate::um::checking() == 0
+        && crate::inplace::probe_level() == 0
+}
+
+/// Whether the `victory-sweep` thread is in [`sweep`] now.
+static SWEEPING_BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has the `victory-sweep` thread run [`sweep`] once, without waiting for it
+/// ([`sweep_thread`]); a sweep still under way stands for this one.
+fn sweep_beside() {
+    static DUE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let worker = || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            loop {
+                let mut due = DUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*due {
+                    due = DUE.1.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+                // Said under the lock, with the asking taken: who asks next
+                // sees one or the other.
+                SWEEPING_BESIDE.store(true, Ordering::Release);
+                *due = false;
+                drop(due);
+                {
+                    let _sweeping = crate::timeline::span("the sweep, beside");
+                    // (A pass that panicked is not left standing for all
+                    // those to come.)
+                    if std::panic::catch_unwind(sweep).is_err() {
+                        tracing::warn!("the sweep beside panicked: the next one is in a second and a half");
+                    }
+                }
+                SWEEPING_BESIDE.store(false, Ordering::Release);
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("victory-sweep".into()).spawn(worker) {
+            tracing::warn!(error = %e, "no thread for the sweep: nothing is let go while VICTORY_SWEEP_THREAD is on");
+        }
+    });
+    *DUE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    DUE.1.notify_one();
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -578,6 +781,9 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     // dozen at a time ([`retire_batched`]).
     if retire_batched() && slow::translates() {
         let full = RETIRE_BATCH.with_borrow_mut(|batch| {
+            if batch.capacity() == 0 && retire_keeps() {
+                batch.reserve_exact(RETIRE_BATCH_MOST);
+            }
             batch.push((started, object));
             batch.len() >= RETIRE_BATCH_MOST
         });
@@ -634,9 +840,37 @@ thread_local! {
     static RETIRE_BATCH: std::cell::RefCell<Vec<(u64, ID3D12Resource)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether a thread's batch ([`retire_batched`]) keeps its memory when it
+/// goes into the line (`VICTORY_RETIRE_KEEP=1`; off by default;
+/// `VICTORY_AB` turns it on and off while the title runs). Taken whole, the
+/// batch began empty again and grew to its 48 in five steps, each a
+/// `realloc` of the process heap, which is one lock for all threads under
+/// Wine: the profile of 2026-11-28 had the translating threads waiting
+/// there under `make_listed`, `constant_at_into` and `keep` more than for
+/// the line's own lock. The same resources go into the line at the same
+/// time, with the same numbers.
+fn retire_keeps() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RETIRE_KEEP") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RETIRE_KEEP"))
+}
+
 /// This thread's batch of retired resources goes into the line (a thread
 /// that translates lists calls it when it runs out of words).
 pub(crate) fn retire_flush() {
+    if retire_keeps() {
+        RETIRE_BATCH.with_borrow_mut(|batch| {
+            if batch.is_empty() {
+                return;
+            }
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            retired.extend(batch.drain(..).map(|(started, object)| (started, Retired::Resource(object))));
+        });
+        return;
+    }
     let batch = RETIRE_BATCH.with_borrow_mut(std::mem::take);
     if batch.is_empty() {
         return;
@@ -672,7 +906,95 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    if bury_async() && !crate::residency::pressured() {
+        bury_later(done);
+    } else {
+        drop(done);
+    }
+}
+
+/// Whether what [`bury`] takes from the line is dropped by a thread of its
+/// own (`victory-bury`, below normal priority) instead of on the thread
+/// that saw the submissions finish: the relay's or the submitting thread
+/// (`VICTORY_BURY_ASYNC=1`; off by default; `VICTORY_AB` turns it on and
+/// off while the title runs). Dropping is releasing D3D12 objects
+/// (thousands of descriptor slots' resources a frame) and the wrappers that
+/// hold them. Never earlier than inline: what is handed over was already
+/// due. Inline while the PC's memory is short (`residency::pressured`), and
+/// where the thread cannot be made.
+///
+/// After crossducking/RAZDA4A-XEN dev d16ca9a (host.rs `bury`), without
+/// its 100 ms wake throttle (which can leave due objects waiting for the
+/// next wake): every batch is handed over through a channel. A wrapper's
+/// drop now runs on that thread, concurrently with the submitting and
+/// relay threads; the retired are D3D12 objects and wrappers counted as
+/// free-threaded (`Retired` is `Send`). Not measured here.
+fn bury_async() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_BURY_ASYNC") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BURY_ASYNC"))
+}
+
+/// Hands `done` to the `victory-bury` thread ([`bury_async`]); drops it
+/// here if there is no such thread.
+fn bury_later(done: Vec<(u64, Retired)>) {
+    type Batch = Vec<(u64, Retired)>;
+    static BURIER: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Batch>>>> = OnceLock::new();
+    let sender = BURIER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<Batch>();
+        let spawned = std::thread::Builder::new().name("victory-bury".into()).spawn(move || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            while let Ok(batch) = receiver.recv() {
+                // A drop that panics does not end the thread.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(batch)));
+            }
+        });
+        spawned.ok().map(|_| Mutex::new(sender))
+    });
+    match sender {
+        Some(sender) => {
+            if let Err(std::sync::mpsc::SendError(done)) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+                drop(done);
+            }
+        }
+        None => drop(done),
+    }
+}
+
+#[cfg(test)]
+mod bury_tests {
+    use super::{Retired, bury_later};
+    use std::sync::mpsc;
+
+    /// What is handed to the burying thread is dropped there, every object,
+    /// in the order handed over.
+    #[test]
+    fn what_is_buried_later_is_dropped_on_its_own_thread() {
+        struct Noted(u32, mpsc::Sender<(u32, std::thread::ThreadId)>);
+        impl Drop for Noted {
+            fn drop(&mut self) {
+                let _ = self.1.send((self.0, std::thread::current().id()));
+            }
+        }
+        let (tell, told) = mpsc::channel();
+        for batch in 0..3u32 {
+            bury_later((0..4).map(|n| (0, Retired::Any(Box::new(Noted(batch * 4 + n, tell.clone()))))).collect());
+        }
+        let here = std::thread::current().id();
+        let got: Vec<u32> = (0..12)
+            .map(|_| {
+                let (n, thread) = told.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                assert_ne!(thread, here);
+                n
+            })
+            .collect();
+        assert_eq!(got, (0..12).collect::<Vec<_>>());
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -723,6 +1045,27 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
     trail.push_back(entry);
 }
 
+/// Things done to objects of our own making (frame generation's thread,
+/// lists and textures; fence waits woken short of their value), newest
+/// last: kept apart from [`TRAIL`], whose 96 places the pipeline library's
+/// loads fill within a second at world entry (the loss of run lk-mi3 was
+/// said with nothing younger than 11 s). Said with it.
+static TRAIL_OWN: Mutex<std::collections::VecDeque<(u64, u32, String)>> = Mutex::new(std::collections::VecDeque::new());
+const TRAIL_OWN_MOST: usize = 32;
+
+/// [`trail`] for [`TRAIL_OWN`].
+pub(crate) fn trail_own(what: impl FnOnce() -> String) {
+    if !trail_on() {
+        return;
+    }
+    let entry = (now_us(), thread_id(), what());
+    let mut trail = TRAIL_OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if trail.len() >= TRAIL_OWN_MOST {
+        trail.pop_front();
+    }
+    trail.push_back(entry);
+}
+
 /// What the submitting thread is doing (0 nothing: between submissions,
 /// 1 preparing one, 2 waiting for the card to run it, 3 copying back what
 /// it wrote), the lists of that submission, and since when ([`now_us`]).
@@ -757,6 +1100,17 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
+    let _ = write!(text, "; {}", crate::um::removal_note());
+    {
+        let own = TRAIL_OWN.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write!(text, "; the last {} things done to objects of our own (frame generation), newest last:", own.len());
+        for (at, thread, what) in own.iter() {
+            let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+        }
+        if !own.is_empty() {
+            text.push('\n');
+        }
+    }
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
@@ -1141,10 +1495,13 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        let held_rtvs = CpuViews::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?;
+        let held_dsvs = CpuViews::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)?;
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        tracing::info!("allocator: {} (VICTORY_ALLOC=mimalloc|system)", crate::alloc::name());
         Ok(Host {
             device,
             queue,
@@ -1156,6 +1513,8 @@ fn create() -> windows::core::Result<Host> {
             dsvs,
             dsv_size,
             next_dsv: AtomicU32::new(0),
+            held_rtvs,
+            held_dsvs,
             messages,
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
@@ -1199,6 +1558,19 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_LATE_WAIT=default` is the default (stage 3 with the relay), not
+    /// off: off, the submitting thread waited for the card at its submissions
+    /// (upstream: 33.9 ms a frame, 50 submissions instead of 17, on an RX 9070 XT).
+    #[test]
+    fn late_wait_default_is_the_default() {
+        use super::late_stage_for;
+        assert_eq!(late_stage_for(Some("default"), true), late_stage_for(None, true), "=default with the relay");
+        assert_eq!(late_stage_for(Some(""), true), late_stage_for(None, true));
+        assert_eq!(late_stage_for(Some("default"), false), 0);
+        assert_eq!(late_stage_for(Some("0"), true), 0);
+        assert_eq!(late_stage_for(Some("2"), true), 2);
+    }
+
     /// Work given to the thread beside the submitting one is done by the
     /// time its end returns, whichever thread did it, with what it wrote
     /// where it borrowed.
@@ -1605,6 +1977,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (`VICTORY_PLANE_NOW`) Some twin in `twins` has its depth plane's pass
+    /// due before the next draw or dispatch ([`TwinUse::now`]).
+    planes_due: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -2001,6 +2376,35 @@ struct TwinUse {
     /// The depth plane's twin holds what the plane lacks although the list
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
+    /// (`VICTORY_PLANE_NOW`) The plane's pass is due before the next draw or
+    /// dispatch ([`HostList::planes_now`]), which then clears `late` too.
+    now: bool,
+}
+
+/// (`VICTORY_PLANE_NOW`, default on; `=0` off) A depth plane that a use
+/// finds behind its twin (a list's shaders wrote the twin, then a draw,
+/// dispatch or target binding uses the depth texture) is given the twin's
+/// contents by its pass before the next draw or dispatch is recorded
+/// ([`crate::draw::State`] binds again after it), not only when the list
+/// closes: before, that draw read the plane as it was (tiled lighting's
+/// material-class plane, tested depth-equal). The pass at the close stays
+/// for planes whose pass did not run so (no draw or dispatch followed);
+/// a pending pass is dropped when the depth texture is written first (a
+/// clear, a copy into it), as it would draw older contents over the write.
+/// Live with `VICTORY_AB` (diagnostics).
+///
+/// From Op-lite/victory-scarlett 183ac80 / 50bd954 (host.rs `plane_now`,
+/// draw.rs `planes_due`), with the close's pass kept as the fallback.
+/// Depth plane passes recorded before a draw or dispatch ([`plane_now`]).
+pub(crate) static PLANES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn plane_now() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PLANE_NOW") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_none_or(|v| v != "0"))
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -2270,6 +2674,7 @@ fn record_plane_pass(
                 ..Default::default()
             };
             let target = host.dsv(depth, Some(&target));
+            let target = target.handle;
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: pass.cpu + (slot * pass.step) as usize,
@@ -2897,8 +3302,46 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 /// a piece hashed when it need not be, or not hashed when it should, costs
 /// a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
+    if refresh_coalesce() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the changed ranges sent up to copies in the card's memory are
+/// coalesced before they go (`VICTORY_REFRESH_COALESCE=1`; off by default):
+/// [`card_send_join`]'s joining of ranges close together (by its variable's
+/// gap, or 4096 bytes if it is not set) and [`rehash_runs`]'s hashing of
+/// touching pieces in one pass, together. Ranges that touch or overlap are
+/// joined already (`shadow::card_dirty`), and a submission's refreshes of
+/// copies in the PC's memory are one span a copy already (`refresh_spans`):
+/// what is left is the gaps of a few bytes to a page between ranges that
+/// the title writes close together (514 ranges a frame for 87 MB in run 102),
+/// each a copy of its own and a hash pass of its own on the card. Another
+/// tree (Ryzen 5 3600, CPU-bound) measured -5 ms a frame by an in-process
+/// A/B for coalescing adjacent dirty ranges before refreshing card copies.
+/// Not measured here.
+///
+/// Neither half changes what the card side holds: bytes between joined
+/// ranges are the card's already, for a copy no shader write was ever
+/// declared for (`shadow::card_joinable`; others are not joined), and a piece
+/// hashed in a run or alone is hashed the same. Both are decided anew for
+/// each send, so diagnostics A/B it live
+/// (`VICTORY_AB=<s>,VICTORY_REFRESH_COALESCE`). Not with
+/// `VICTORY_REFRESH_ON_CARD=1` (see [`card_send_join`]).
+fn refresh_coalesce() -> bool {
+    if card_steps::refresh_on_card() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_REFRESH_COALESCE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    // On unless `0`: 1.0 ms a frame faster in an in-process A/B at the test
+    // scene (19 phases each side, the median of neighbour differences).
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_COALESCE").is_none_or(|v| v != "0"))
 }
 
 /// Whether the changed ranges sent up to copies in the card's memory go in
@@ -2912,10 +3355,12 @@ fn rehash_runs() -> bool {
 /// Project Neptune VI v1.0.2; not measured on this tree.
 fn card_send_join() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
-    *GAP.get_or_init(|| {
+    let gap = *GAP.get_or_init(|| {
         let gap = std::env::var("VICTORY_CARD_SEND_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         if card_steps::refresh_on_card() { 0 } else { gap }
-    })
+    });
+    // [`refresh_coalesce`]: its gap, or a page.
+    if gap == 0 && refresh_coalesce() { 4096 } else { gap }
 }
 
 /// Whether the list that sends changed ranges up to copies in the card's
@@ -3116,7 +3561,7 @@ struct Deferred {
     /// (`place::constants_back`).
     placed_buffers: Vec<ID3D12Resource>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures the list samples without recording their upload: uploaded
     /// in its prelude if its submission's check finds them changed
     /// ([`crate::texture::prelude_upload_on`]).
@@ -3236,22 +3681,30 @@ pub(crate) fn late() -> bool {
     late_stage() > 0
 }
 
-/// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
+/// `VICTORY_LATE_WAIT`: 0 (off), 1, 2 ([`late_exact`]) or 3; unset, empty or
+/// `default`: 3 with the relay, off without it.
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
         if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
             return 0;
         }
-        match std::env::var("VICTORY_LATE_WAIT").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 2,
-            Ok("3") => 3,
-            // The relay alone: on top of stage 3.
-            Err(_) if crate::shadow::relay() => 3,
-            _ => 0,
-        }
+        late_stage_for(std::env::var("VICTORY_LATE_WAIT").ok().as_deref(), crate::shadow::relay())
     })
+}
+
+/// [`late_stage`] for what `VICTORY_LATE_WAIT` says (`None`: unset) and
+/// whether the relay is on: unset, empty or `default` is the default (3 with
+/// the relay, off without it), not off.
+fn late_stage_for(asked: Option<&str>, relay: bool) -> u8 {
+    match asked.map(str::trim).filter(|v| !matches!(*v, "" | "default")) {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        // The relay alone: on top of stage 3.
+        None if relay => 3,
+        _ => 0,
+    }
 }
 
 /// Stage 2 of [`late`] (`VICTORY_LATE_WAIT=2`): point 3 of its list is no
@@ -4755,6 +5208,15 @@ fn late_line(frames: f64) {
             t[2],
             t[3],
         );
+        let c: Vec<f64> = place::CARD_ONLY.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if c[0] > 0.0 {
+            tracing::info!(
+                "of the title buffer copies at their place, per frame (VICTORY_UNIFIED_CARD_COPIES=1): {:.2} of {:.1} KB done by the card \
+                 into title memory in place",
+                c[0],
+                c[1] / 1024.0,
+            );
+        }
         if card_steps::stage() >= 3 {
             tracing::info!(
                 "of the title buffer copies at their place, per frame (VICTORY_CARD_STEPS=3): {:.2} read by the card out of title \
@@ -4774,6 +5236,9 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     beside::log(frames);
     crate::draw::table_memo_line(frames);
+    crate::draw::list_alias_line(frames);
+    crate::shadow::back_max_line(frames);
+    crate::pipeline::library::samplers_line();
     crate::table_cache::line(frames);
     if warm_ahead() {
         let w: Vec<f64> = WARMED.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -4788,6 +5253,10 @@ fn late_line(frames: f64) {
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
     crate::port::log(frames);
+    // Driver-mapped unified memory (`VICTORY_UNIFIED=1`): every 10 s.
+    if let Some(line) = crate::um::line() {
+        tracing::info!("{line}");
+    }
     lead::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4822,7 +5291,7 @@ pub(crate) mod awake;
 /// A piece of a submission's preparing done by a kept thread beside the
 /// submitting one.
 mod beside;
-mod card_steps;
+pub(crate) mod card_steps;
 pub(crate) mod diet;
 pub(crate) mod indirects;
 mod hud;
@@ -4912,6 +5381,7 @@ fn snapshots_beside() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOTS_BESIDE").is_none_or(|v| v != "0"))
 }
 pub(crate) mod lead;
+mod frame_times;
 #[cfg(feature = "diagnostics")]
 mod panel;
 pub(crate) mod passes;
@@ -5264,6 +5734,30 @@ impl Host {
         list
     }
 
+    /// Records a list of our own with `f`, runs it on the host queue and
+    /// waits for it (the unified memory check, `crate::um::check`; from
+    /// VIctory-xmem `host.rs`).
+    pub(crate) fn run_own(&self, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
+        let (allocator, list) = self.make_prelude()?;
+        // SAFETY: our own allocator, list, fence and event; the list is
+        // waited for before they go.
+        unsafe {
+            allocator.Reset().ok()?;
+            list.Reset(&allocator, None).ok()?;
+            f(&list);
+            list.Close().ok()?;
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let event = CreateEventW(None, false, false, None).ok()?;
+            self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+            let done = self.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
+            if done.is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            done.ok()
+        }
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
@@ -5334,6 +5828,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                planes_due: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6934,10 +7429,28 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_thread() {
+            // (`VICTORY_SWEEP_THREAD`) On a thread of its own, and no moment
+            // made with nothing in the air: what it lets go of is what
+            // nothing holds.
+            if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+                SWEPT.store(now_ms(), Ordering::Relaxed);
+                sweep_beside();
+            }
+        } else if SWEEPING_BESIDE.load(Ordering::Acquire) {
+            // The switch went off (`VICTORY_AB`) with that thread's sweep
+            // under way: it stands for this one.
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
+            // `VICTORY_UNIFIED_CHECK=<MB>`: what the card reads of unified
+            // memory against what the title has there, with nothing in the air.
+            crate::um::check(self);
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 && sweep_in_flight() {
+            // Behind the flights, not waiting for them ([`sweep_in_flight`]).
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
@@ -6948,6 +7461,9 @@ impl Host {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
+            // `VICTORY_UNIFIED_CHECK=<MB>`: what the card reads of unified
+            // memory against what the title has there, with nothing in the air.
+            crate::um::check(self);
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -7638,39 +8154,40 @@ impl Host {
         first_error
     }
 
-    /// A host render target view of `resource`, valid until it is recorded.
-    pub(crate) fn rtv(
-        &self,
-        resource: Option<&ID3D12Resource>,
-        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
-    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
-        // SAFETY: a slot of our heap and a live resource, or none with a
-        // description (a typed null view).
-        unsafe {
-            let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.rtv_size) as usize;
-            self.device
-                .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
-            handle
+    /// A slot for a render target (`depth`: a depth) view: held until the
+    /// view is dropped ([`cpu_views_held`]), or the ring's next.
+    fn cpu_view(&self, depth: bool) -> CpuView<'_> {
+        if cpu_views_held()
+            && let Some(view) = if depth { &self.held_dsvs } else { &self.held_rtvs }.take(&self.device)
+        {
+            return view;
         }
+        let (heap, size, next) =
+            if depth { (&self.dsvs, self.dsv_size, &self.next_dsv) } else { (&self.rtvs, self.rtv_size, &self.next_rtv) };
+        let slot = next.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        // SAFETY: a live heap.
+        let mut handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        handle.ptr += (slot * size) as usize;
+        CpuView { handle, held: Held::Ring }
     }
 
-    /// A host depth view of `resource`, valid until it is recorded.
-    pub(crate) fn dsv(
-        &self,
-        resource: &ID3D12Resource,
-        desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
-    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
-        // SAFETY: a slot of our heap and a live resource.
-        unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.dsv_size) as usize;
-            self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
-        }
+    /// A host render target view of `resource`: keep it until the command
+    /// that uses it is recorded.
+    pub(crate) fn rtv(&self, resource: Option<&ID3D12Resource>, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> CpuView<'_> {
+        let view = self.cpu_view(false);
+        // SAFETY: a slot of ours and a live resource, or none with a
+        // description (a typed null view).
+        unsafe { self.device.CreateRenderTargetView(resource, desc.map(|d| d as *const _), view.handle) };
+        view
+    }
+
+    /// A host depth view of `resource`: keep it until the command that uses
+    /// it is recorded.
+    pub(crate) fn dsv(&self, resource: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> CpuView<'_> {
+        let view = self.cpu_view(true);
+        // SAFETY: a slot of ours and a live resource.
+        unsafe { self.device.CreateDepthStencilView(resource, desc.map(|d| d as *const _), view.handle) };
+        view
     }
 
     /// 1-descriptor shader-visible CBV/SRV/UAV fallback heap for directly-indexed root signatures.
@@ -7935,6 +8452,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.planes_due.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         passes::reset(self);
         #[cfg(feature = "diagnostics")]
@@ -8106,6 +8624,7 @@ impl HostList {
                 behind: [None; 2],
                 writing: false,
                 late: false,
+                now: false,
             });
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
@@ -8135,6 +8654,17 @@ impl HostList {
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            // (`VICTORY_PLANE_NOW`) Before the next draw or dispatch instead.
+            if plane_now() {
+                u.now = true;
+                self.planes_due.store(true, Ordering::Relaxed);
+            }
+        } else if write && !colour {
+            // The depth texture written (cleared, copied into) after the
+            // use that found the plane behind and before any draw: the
+            // pass would draw older contents over it. Left to the close, as
+            // without the switch.
+            u.now = false;
         }
         drop(twins);
         if copy {
@@ -8146,6 +8676,37 @@ impl HostList {
         if colour && let Some(plane) = &twin.plane {
             self.settle(plane, UNORDERED_ACCESS);
         }
+        true
+    }
+
+    /// (`VICTORY_PLANE_NOW`) Before a draw or dispatch, after its bind:
+    /// records the passes of the depth planes due ([`TwinUse::now`]), which
+    /// leave a pipeline, heaps and targets of ours set. True if any was
+    /// recorded: the caller sets the title's state on the list again
+    /// ([`crate::draw::State::replay`]) and binds anew.
+    pub(crate) fn planes_now(&self) -> bool {
+        if !self.planes_due.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let due: Vec<_> = twins
+            .values_mut()
+            .filter(|u| u.now)
+            .map(|u| {
+                u.now = false;
+                u.late = false;
+                (u.depth.clone(), u.twin.clone())
+            })
+            .collect();
+        drop(twins);
+        for (depth, twin) in &due {
+            self.pass_plane(depth, twin);
+        }
+        if due.is_empty() {
+            return false;
+        }
+        PLANES_NOW.fetch_add(due.len() as u64, Ordering::Relaxed);
+        self.changed_something();
         true
     }
 
@@ -9092,7 +9653,7 @@ impl HostList {
                     if crate::port_journal::named() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
                     }
-                    let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    let free = !p.card_only() && !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
                         batch.title_written();
@@ -9438,6 +9999,33 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// ([`refresh_lean`]) The entry of `ahead` that [`Batch::add`] last
+    /// found an address in: (copy, from, to), copy 0 for none. Given up
+    /// wherever an entry of `ahead` goes or is put anew.
+    last_ahead: (usize, usize, usize),
+}
+
+/// `VICTORY_REFRESH_LEAN=1` (off by default; `VICTORY_AB` turns it on and
+/// off while the title runs, in release builds too): three shorter ways to
+/// the same refreshes, the same bytes copied in the same order per copy.
+/// - [`Batch::add`] remembers the entry of `ahead` it last found an address
+///   in, and asks the table only for another (a list's refreshes of one
+///   copy come one after the other);
+/// - [`Batch::refresh_spans`] hands the kept threads up to 32 copies at a
+///   time, not one (thousands of copies, most of which copy nothing); each
+///   copy is still refreshed by one thread;
+/// - `crate::shadow::send_copied` looks at a copy's range before it takes
+///   the copy (it took every copy in the card's memory to find the few a
+///   title copy lies in).
+/// From zocram4cc/victory-linux-perf dba0e92a9, accf864b2, 995574aea (after
+/// Some1sm/clankerVI waves 29c, 24b, 24a), there without a switch; they
+/// measured -1.7 ms mean over two pairs, the output bit for bit the same.
+/// Here: `ahead` holds one range per copy and a new one takes its place, so
+/// what is remembered is given up at every insert too; the copies per job
+/// are a 64th of the spans, 32 at most, so that a short submission still
+/// spreads over all the threads.
+pub(crate) fn refresh_lean() -> bool {
+    crate::opted_live!("VICTORY_REFRESH_LEAN")
 }
 
 thread_local! {
@@ -9930,6 +10518,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.last_ahead.0 = 0;
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -9962,7 +10551,15 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if refresh_lean() {
+            if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+                return;
+            }
+            if let Some(&(from, to)) = self.ahead.get(&key).filter(|&&(from, to)| from <= address && end <= to) {
+                self.last_ahead = (key, from, to);
+                return;
+            }
+        } else if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
         match self.index.get(&key) {
@@ -9983,7 +10580,11 @@ impl Batch {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead.0 = 0;
+            }
         }
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
@@ -10030,6 +10631,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead.0 = 0;
         self.textures.clear();
     }
 
@@ -10126,6 +10728,7 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        self.last_ahead.0 = 0;
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -10161,19 +10764,22 @@ impl Batch {
         let spread = slow::part_start();
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // ([`refresh_lean`]) Copies a job: up to 32, and 64 jobs at the least.
+        let per = if refresh_lean() { (spans.len() / 64).clamp(1, 32) } else { 1 };
+        crate::shadow::wide_each(spans.len().div_ceil(per) + due.len(), move |i| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+            let Some(job) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            for (shadow, from, to) in &spans[job * per..((job + 1) * per).min(spans.len())] {
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                Self::update(shadow, *from, *to);
             }
-            Self::update(shadow, *from, *to);
         });
         slow::part_since(slow::Part::Spread, spread);
         if ahead {
@@ -10215,6 +10821,7 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        self.last_ahead.0 = 0;
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -11103,6 +11710,8 @@ struct Meter {
     caption: Option<Vec<u16>>,
     /// The presents' times, for slow frames (`slow`).
     slow: slow::Frames,
+    /// Every present's time into a file (`VICTORY_FRAME_TIMES_FILE`).
+    times: Option<frame_times::FrameTimes>,
 }
 
 impl Meter {
@@ -11117,6 +11726,7 @@ impl Meter {
             logged: now,
             caption: None,
             slow: slow::Frames::new(),
+            times: frame_times::FrameTimes::new(),
         }
     }
 
@@ -11377,6 +11987,12 @@ impl Report {
         if !r.five {
             return;
         }
+        // Every other five-second report: the two numbers of the placed-view
+        // leak (the shapes filling, entries nothing releases).
+        static PLACED_LINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if PLACED_LINE.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+            tracing::info!("{}", crate::descriptor::placed_line());
+        }
         tracing::info!(
             "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
             crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -11416,11 +12032,12 @@ impl Report {
             tracing::info!(
                 "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                  levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
-                 {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
+                 {flipped} slots made from their new view after its upload had run ({missed} written again first, {} made due again: VICTORY_FLIP_REQUEUE); {} uploads left \
                  out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
                  {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
                 bytes >> 20,
                 whole >> 20,
+                crate::descriptor::host::FLIP_REQUEUED.load(Ordering::Relaxed),
                 crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
                 crate::pool::texture_room() >> 20,
                 crate::resource::SWEPT_US[0].load(Ordering::Relaxed),
@@ -11494,13 +12111,14 @@ impl Report {
             du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
             du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             refused = format!(
-                "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass ({} passes recorded before the next draw or dispatch, VICTORY_PLANE_NOW)",
                 crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                 crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
-                crate::resource::PLANES[2].load(Ordering::Relaxed)
+                crate::resource::PLANES[2].load(Ordering::Relaxed),
+                PLANES_NOW.load(Ordering::Relaxed)
             ),
             making = crate::pipeline::making(),
             placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
@@ -11518,6 +12136,7 @@ impl Report {
             );
             traffic::line(r.copy_stats_frames as f64);
             crate::copystat::log(r.copy_stats_frames as f64);
+            crate::cullstat::log(r.copy_stats_frames as f64);
             for (why, n) in drops.iter().take(40) {
                 tracing::info!(
                     "dropped {:.1}/frame without a host pipeline: {why}",
@@ -11927,6 +12546,9 @@ impl Host {
             }
             let _metering = slow::enter(slow::Phase::Meter);
             p.meter.slow.presented(frame);
+            if let Some(times) = p.meter.times.as_mut() {
+                times.presented();
+            }
             showing.next("the frame meter");
             // Decided once: the overlay and the panel take their counters
             // before the frame line takes them back to 0.
@@ -13314,14 +13936,16 @@ mod refresh_tests {
             assert_eq!(look(false, "never taken"), len);
             assert_eq!(look(true, "taken"), 0);
             assert_eq!(look(true, "taken"), 0);
+            // (A byte that is not there yet: a store that leaves a guarded
+            // block as it is is no write, `crate::titlewrite::store`.)
             // SAFETY: the test's own memory.
-            unsafe { ((region + 600) as *mut u8).write_volatile(1) };
+            unsafe { ((region + 600) as *mut u8).write_volatile(2) };
             // (The kernel names the 4 KiB, the guards only the block.)
             assert_eq!(look(false, "written at its end"), if view { PAGE } else { 4096 } - 500);
             assert_eq!(look(true, "taken again"), 0);
             // Outside the range, on its last page.
             // SAFETY: as above.
-            unsafe { ((region + 5 * PAGE + 600) as *mut u8).write_volatile(1) };
+            unsafe { ((region + 5 * PAGE + 600) as *mut u8).write_volatile(2) };
             assert_eq!(look(false, "written on its last page"), 500);
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));

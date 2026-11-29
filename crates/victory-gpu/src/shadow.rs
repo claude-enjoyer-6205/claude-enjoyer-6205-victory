@@ -320,8 +320,9 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, each with its range (start, end), which
+/// never changes: [`send_copied`] looks at it before it takes the copy.
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -348,7 +349,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.2.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -712,7 +713,16 @@ pub(crate) fn copy_spread(copies: Vec<(usize, usize, usize)>, piece: usize) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    // (`VICTORY_REFRESH_LEAN`, `crate::host::refresh_lean`) Only the copies
+    // the range lies in are taken, in the same order: thousands were, for a
+    // few. After Some1sm/clankerVI wave 24a (zocram4cc/victory-linux-perf
+    // 995574aea, c343b9f44).
+    let hits: Vec<Arc<Shadow>> = if crate::host::refresh_lean() {
+        overlapping(&CARDED.lock().unwrap_or_else(|e| e.into_inner()), dst, len).filter_map(std::sync::Weak::upgrade).collect()
+    } else {
+        carded_copies()
+    };
+    for shadow in hits {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -728,7 +738,38 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect()
+}
+
+/// Of `carded` (each with its range, start and end), those whose range
+/// overlaps `[dst, dst + len)`, in their order.
+fn overlapping<T>(carded: &[(usize, usize, T)], dst: usize, len: usize) -> impl Iterator<Item = &T> {
+    let dst_end = dst + len;
+    carded.iter().filter(move |(start, end, _)| dst.max(*start) < dst_end.min(*end)).map(|(_, _, copy)| copy)
+}
+
+#[cfg(test)]
+mod carded_tests {
+    use super::overlapping;
+
+    /// (`VICTORY_REFRESH_LEAN`) [`super::send_copied`] takes the copies the
+    /// range lies in, those it found by taking them all, in the same order.
+    #[test]
+    fn send_copied_only_takes_the_copies_that_overlap() {
+        let carded: Vec<(usize, usize, u32)> = vec![(0, 100, 1), (100, 200, 2), (150, 160, 3), (300, 400, 4), (40, 60, 5)];
+        let hits = |dst: usize, len: usize| -> Vec<u32> { overlapping(&carded, dst, len).copied().collect() };
+        // As the loop over all of them finds them: those with a piece in the range.
+        let all = |dst: usize, len: usize| -> Vec<u32> {
+            carded.iter().filter(|&&(start, end, _)| dst.max(start) < (dst + len).min(end)).map(|c| c.2).collect()
+        };
+        assert_eq!(hits(50, 10), vec![1, 5], "a range inside copies 1 and 5");
+        assert_eq!(hits(90, 20), vec![1, 2], "a range across the end of copy 1");
+        assert_eq!(hits(0, 1000), vec![1, 2, 3, 4, 5], "a range over every copy");
+        assert_eq!(hits(200, 100), Vec::<u32>::new(), "a range between copies 2 and 4");
+        for (dst, len) in [(50, 10), (90, 20), (0, 1000), (200, 100), (99, 1), (100, 1), (159, 141), (0, 0), (150, 0)] {
+            assert_eq!(hits(dst, len), all(dst, len), "{dst}+{len}");
+        }
+    }
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1040,6 +1081,29 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if merge_avx2() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 (checked just now).
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+/// Whether [`merge_piece`] goes 32 bytes at a time with AVX2 where the
+/// processor has it, and passes over every 32 bytes where the card's memory
+/// equals the reference without storing anything (`VICTORY_MERGE_AVX2`, on
+/// unless `0`; `VICTORY_AB` turns it on and off while the title runs).
+///
+/// From crossducking/RAZDA4A-XEN dev 453597e (shadow.rs). What comes out is
+/// the scalar merge's, byte for byte (`merge_piece_tests`); it stores less
+/// (a block where nothing changed is not written back, into either side),
+/// never more. Not measured here.
+fn merge_avx2() -> bool {
+    crate::toggled!("VICTORY_MERGE_AVX2")
+}
+
+/// [`merge_piece`] a byte at a time.
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -1049,6 +1113,96 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+/// [`merge_piece`] 32 bytes at a time: a block where `now` equals `held`
+/// changes nothing and is passed over; any other is blended (the card's
+/// bytes where they differ from `held`, the title's elsewhere), stored into
+/// `title` only where that changes it, and `held` becomes `now`. The tail
+/// goes byte by byte.
+///
+/// # Safety
+/// The processor has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::{__m256i, _mm256_blendv_epi8, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_storeu_si256};
+    let n = now.len().min(held.len()).min(title.len());
+    let (np, hp, tp) = (now.as_ptr(), held.as_mut_ptr(), title.as_mut_ptr());
+    let mut i = 0;
+    let mut differs = false;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`, the shortest of the three: every load and
+        // store is inside its slice (unaligned loads and stores).
+        unsafe {
+            let vn = _mm256_loadu_si256(np.add(i).cast::<__m256i>());
+            let vh = _mm256_loadu_si256(hp.add(i).cast::<__m256i>());
+            let same = _mm256_cmpeq_epi8(vn, vh);
+            if _mm256_movemask_epi8(same) != -1 {
+                let vt = _mm256_loadu_si256(tp.add(i).cast::<__m256i>());
+                // Where `same` is set, the title's byte; elsewhere the card's.
+                let merged = _mm256_blendv_epi8(vn, vt, same);
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, vt)) != -1 {
+                    _mm256_storeu_si256(tp.add(i).cast::<__m256i>(), merged);
+                    differs = true;
+                }
+                // Where `same` is set `held` already equals `now`.
+                _mm256_storeu_si256(hp.add(i).cast::<__m256i>(), vn);
+            }
+        }
+        i += 32;
+    }
+    if i < n {
+        differs |= merge_piece_scalar(&now[i..n], &mut held[i..n], &mut title[i..n]);
+    }
+    differs
+}
+
+#[cfg(test)]
+mod merge_piece_tests {
+    use super::merge_piece_scalar;
+
+    /// The AVX2 merge leaves both sides as the scalar one does, and says the
+    /// same, for every length around the 32-byte blocks and for changes by
+    /// the card, by the title, by both and by both to the same value.
+    /// (From crossducking/RAZDA4A-XEN dev 453597e.)
+    #[test]
+    fn avx2_merge_is_the_scalar_merge() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut seed = 0x517c_c1b7_2722_0a95u64;
+            let mut next = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 32) as u8
+            };
+            for len in [0, 1, 7, 15, 31, 32, 33, 63, 64, 65, 127, 256, 4096, 4099] {
+                for pattern in 0..6 {
+                    let held: Vec<u8> = (0..len).map(|_| next()).collect();
+                    let (mut now, mut title) = (held.clone(), held.clone());
+                    for k in 0..len {
+                        let r = next();
+                        if pattern == 1 || (pattern >= 3 && r < 24) {
+                            now[k] = now[k].wrapping_add(3);
+                        }
+                        if pattern == 2 || (pattern >= 4 && r & 0xf0 == 0x30) {
+                            title[k] = title[k].wrapping_add(9);
+                        }
+                        if pattern == 5 && r & 7 == 0 {
+                            now[k] = held[k].wrapping_add(5);
+                            title[k] = now[k];
+                        }
+                    }
+                    let (mut h1, mut t1) = (held.clone(), title.clone());
+                    let (mut h2, mut t2) = (held.clone(), title.clone());
+                    let scalar = merge_piece_scalar(&now, &mut h1, &mut t1);
+                    // SAFETY: the processor has AVX2.
+                    let wide = unsafe { super::merge_piece_avx2(&now, &mut h2, &mut t2) };
+                    assert_eq!(scalar, wide, "len {len} pattern {pattern}");
+                    assert_eq!((&h1, &t1), (&h2, &t2), "len {len} pattern {pattern}");
+                }
+            }
+        }
+    }
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -1396,9 +1550,36 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         .map(|i| chunk * DIFF_CHUNK + i)
 }
 
+/// Cut backwards to a piece boundary inside the span being scanned. The
+/// first cut of a span that does not start on a piece is the span's start:
+/// subtracting its offset into the piece would run below it (and wrap).
+fn scan_boundary(start: usize, from: usize, at: usize) -> usize {
+    at.saturating_sub((start + at) % PIECE).max(from)
+}
+
 #[cfg(test)]
 mod difference_tests {
-    use super::{first_difference, last_difference};
+    use super::{PIECE, first_difference, last_difference, scan_boundary};
+
+    #[test]
+    fn unaligned_parallel_scan_covers_the_first_piece() {
+        let span = 48 << 20;
+        for start in [0, 1, 31, PIECE - 1] {
+            for from in [0, 1, 31, PIECE - 1, PIECE + 3] {
+                let end = from + span;
+                let cuts = [
+                    scan_boundary(start, from, from),
+                    scan_boundary(start, from, from + span / 3),
+                    scan_boundary(start, from, from + 2 * span / 3),
+                    end,
+                ];
+                assert_eq!(cuts[0], from);
+                assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]));
+                assert_eq!((start + cuts[1]) % PIECE, 0);
+                assert_eq!((start + cuts[2]) % PIECE, 0);
+            }
+        }
+    }
 
     /// The chunk searches agree with a byte-wise scan across chunk boundaries.
     #[test]
@@ -3587,6 +3768,66 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// `VICTORY_GPU_BACK_MAX_KB=n` (unset: off, every range as before; an A/B
+/// experiment, not a fix): a range over `n` KiB that shaders are declared
+/// to write in a host copy (not in place, not one `crate::wc` already
+/// leaves) is not declared to the list at all ([`Shadow::gpu_writes`]):
+/// nothing snapshotted or compared for it, nothing copied back into title
+/// memory, no flight ordered or waited for on its account. `0`: no range is
+/// copied back. With `VICTORY_AB` naming the switch (diagnostics) it goes on
+/// and off live, with `n` from the variable or 256 if unset.
+///
+/// **Risk: wrong whenever the title's CPU reads those bytes.** It applies
+/// to every kind of title memory a copy holds (not only write-combined, as
+/// `VICTORY_WC_NO_BACK` does), by the declared range's length, so:
+/// - the CPU reads older bytes where shaders wrote a big range it reads
+///   back (GPU-driven culling or occlusion results, readbacks the title
+///   makes through a shader rather than a copy, histogram/exposure buffers
+///   inside a larger declared view, structure-builder outputs the CPU walks);
+/// - a page the title's CPU writes in such a range is refreshed up into the
+///   copy whole, taking back what shaders wrote in that page (the range is
+///   no longer pending, so nothing holds the refresh off);
+/// - another host copy of the same bytes (a texture placed in the buffer)
+///   and the runtime's own CPU copies or fills from that memory (title
+///   buffer copies, upload fills) see the older bytes;
+/// - with submissions sent ahead, such a refresh is not ordered after the
+///   flight that writes the range.
+///
+/// From Op-lite/victory-scarlett working tree (uncommitted; theirs after
+/// clankenjoyer/scarlet-fps 24e9826), host.rs `defer_gpu_write`, where it
+/// skips the whole declaration (`Step::GpuWrite`). Theirs sat in
+/// `defer_gpu_write`; here it is in `gpu_writes`, so the in-place
+/// declaration kept for flight ordering is never skipped. Not measured here.
+fn back_max() -> Option<u64> {
+    static MOST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_GPU_BACK_MAX_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(kb) = most {
+            tracing::warn!("shader writes of ranges over {kb} KiB are not copied back into title memory (VICTORY_GPU_BACK_MAX_KB): the title's CPU reads older bytes there");
+        }
+        most
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GPU_BACK_MAX_KB") {
+        return on.then(|| most.unwrap_or(256) << 10);
+    }
+    most.map(|kb| kb << 10)
+}
+
+/// Bytes of declared ranges left on the card by [`back_max`].
+pub(crate) static BACK_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// For the frame lines.
+pub(crate) fn back_max_line(frames: f64) {
+    let left = BACK_LEFT.swap(0, Ordering::Relaxed);
+    if left > 0 {
+        tracing::info!(
+            "shader-written ranges not copied back (VICTORY_GPU_BACK_MAX_KB) per frame: {:.1} MB",
+            left as f64 / frames.max(1.0) / 1048576.0
+        );
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3761,6 +4002,12 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // (`VICTORY_GPU_BACK_MAX_KB`, an experiment, off) A range over the
+        // limit is not declared: what shaders write there stays in the copy.
+        if back_max().is_some_and(|most| len > most) {
+            BACK_LEFT.fetch_add(len, Ordering::Relaxed);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -4057,7 +4304,7 @@ impl Shadow {
                 return to;
             }
             let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
+            scan_boundary(start, from, at)
         };
         let scan = &scan;
         std::thread::scope(|s| {
@@ -6100,9 +6347,9 @@ fn carded(shadow: &Arc<Shadow>) {
     let _ = card.me.set(Arc::downgrade(shadow));
     {
         let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        carded.push(Arc::downgrade(shadow));
+        carded.push((shadow.start as usize, (shadow.start + shadow.len) as usize, Arc::downgrade(shadow)));
         if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-            carded.retain(|weak| weak.strong_count() > 0);
+            carded.retain(|(_, _, weak)| weak.strong_count() > 0);
             KEPT.store(carded.len(), Ordering::Relaxed);
         }
     }

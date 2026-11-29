@@ -116,6 +116,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_LOCAL",
             "VICTORY_F16_NEAREST",
             "VICTORY_HELPER_OWN",
+            // Whether killed pixel lanes go on with their live quad.
+            "VICTORY_LIVE_QUADS",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
             "VICTORY_STRICT_JOINS",
@@ -157,6 +159,22 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // A program's constant table only past its instructions (upstream
+        // #2143, `VICTORY_CODE_TABLE_AFTER=1`): only when on, likewise.
+        if victory_shader::emit::code_table_after() {
+            bytes.extend_from_slice(b"VICTORY_CODE_TABLE_AFTER=1");
+        }
+        // Legacy multiplies written plain (`VICTORY_LEGACY_MUL_PLAIN=1`):
+        // only when on, likewise.
+        bytes.extend_from_slice(legacy_mul_plain_mark(victory_shader::emit::legacy_mul_plain()));
+        // The programs named for early depth (vibr 34ceddaa6; `VICTORY_EARLY_DEPTH=named` or
+        // `=rule` gives it to them, and that variable is in the list above): only when some
+        // are named, likewise.
+        if let Some(named) = std::env::var_os("VICTORY_EARLY_DEPTH_FOR").filter(|v| !v.is_empty()) {
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH_FOR=");
+            bytes.extend_from_slice(named.as_encoded_bytes());
+            bytes.push(0);
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -165,6 +183,23 @@ fn build() -> [u8; 32] {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
+}
+
+/// What [`build`] adds for `VICTORY_LEGACY_MUL_PLAIN`
+/// (`victory_shader::emit::legacy_mul_plain`): nothing when it is off, so
+/// the translations cached before the switch existed are still found; with
+/// it on, a mark that is no other switch's and not the start of one, so no
+/// two settings share a key.
+fn legacy_mul_plain_mark(on: bool) -> &'static [u8] {
+    if on { b"VICTORY_LEGACY_MUL_PLAIN=1" } else { b"" }
+}
+
+/// (vibr 34ceddaa6) Runs `f` (the translation of the container `c`) with `c` taken as named in
+/// `VICTORY_EARLY_DEPTH_FOR` if it is; hashed only when some program is named.
+fn with_early_depth_for<R>(c: &[u8], f: impl FnOnce() -> R) -> R {
+    use victory_shader::emit;
+    let named = emit::early_depth_names_any() && emit::early_depth_named(&blake3::hash(c).to_hex());
+    emit::with_early_depth_named(named, f)
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -179,7 +214,9 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        with_early_depth_for(c, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -191,7 +228,9 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        with_early_depth_for(c, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
@@ -504,6 +543,33 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+        }
+    }
+
+    /// `VICTORY_LEGACY_MUL_PLAIN`: off, the key is what it was before the
+    /// switch existed; on, it is another, and no other switch's.
+    #[test]
+    fn legacy_mul_plain_has_a_key_of_its_own() {
+        assert!(legacy_mul_plain_mark(false).is_empty());
+        let on = legacy_mul_plain_mark(true);
+        assert!(!on.is_empty());
+        let others: [&[u8]; 3] = [b"raw typed loads", b"VICTORY_PORT_CBV=1", b"VICTORY_CODE_TABLE_AFTER=1"];
+        for other in others {
+            assert!(!other.starts_with(on) && !on.starts_with(other));
+        }
+        let key = |marks: &[&[u8]]| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"version 1");
+            for mark in marks {
+                hash.update(mark);
+            }
+            *hash.finalize().as_bytes()
+        };
+        assert_eq!(key(&[legacy_mul_plain_mark(false)]), key(&[]));
+        assert_ne!(key(&[on]), key(&[]));
+        for other in others {
+            assert_ne!(key(&[other, on]), key(&[other]));
+            assert_ne!(key(&[other, on]), key(&[on]));
         }
     }
 

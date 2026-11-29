@@ -436,7 +436,8 @@ fn windows() -> bool {
 /// ours: there is nothing between them to wait for but draws that store to
 /// no buffer.
 ///
-/// `VICTORY_INDIRECT_BATCH=2`: a dispatch does not end the batch before the
+/// `VICTORY_INDIRECT_BATCH=2` (the default since 2026-11-28; `=1` the old way): a dispatch
+/// does not end the batch before the
 /// title waits for it (a barrier, or a pipeline sync) or draws: what a
 /// dispatch writes is not there for a later command without a wait, and
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
@@ -446,8 +447,8 @@ fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
-        Ok("2") => 2,
-        _ => 1,
+        Ok("1") => 1,
+        _ => 2,
     })
 }
 
@@ -648,6 +649,52 @@ fn copy_stands(seen: Seen, handle: u64) -> bool {
                 Some(crate::descriptor::View::Shader(p, _) | crate::descriptor::View::Unordered(p, _, _)) if p == r
             ) && copy_of(r) == copy
         }),
+    }
+}
+
+/// (`VICTORY_LIST_ALIAS_EXACT`, default on; `=0` off) A view of a new
+/// table that the list made readable earlier ([`HostHeap::make_listed`]'s
+/// `ready`, by list epoch) is made readable again when it shows a texture
+/// read through an alias copy (`crate::texture::alias`): that copy follows
+/// the source texture's writes, which need not move the list's epoch, so
+/// the skip could read the copy as it was. Costs only the re-check (the
+/// copy is redone only when due). Live with `VICTORY_AB` (diagnostics).
+///
+/// From Op-lite/victory-scarlett c45b43e, draw.rs `list_alias_exact`.
+fn list_alias_exact() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_ALIAS_EXACT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_ALIAS_EXACT").is_none_or(|v| v != "0"))
+}
+
+/// (`VICTORY_LIST_ALIAS_EXACT`) Ready skips refused for an aliased texture,
+/// and of them those whose re-check redid the copy (a stale read without).
+static LIST_ALIAS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether `view` (directly or placed in memory) shows a texture read through
+/// an alias copy (`crate::texture::alias`).
+fn aliased_view(view: &View) -> bool {
+    let resource = match view {
+        View::Shader(r, _) => Some(*r),
+        View::Placed(..) => match crate::descriptor::host::placed_texture(view) {
+            Some(View::Shader(r, _)) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    };
+    resource.is_some_and(|r| crate::resource::alias_of(r as This).is_some())
+}
+
+/// For the frame lines.
+pub(crate) fn list_alias_line(frames: f64) {
+    let [a, b] = [0, 1].map(|i| LIST_ALIAS[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if a > 0.0 {
+        tracing::info!(
+            "aliased views of new tables (VICTORY_LIST_ALIAS_EXACT) per frame: {a:.1} taken as ready checked again, {b:.1} of them had their copy redone (a stale read without the switch)"
+        );
     }
 }
 
@@ -928,13 +975,245 @@ struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    /// With [`sweep_incremental`]: the same by slot, and each copy's span
+    /// kept up to date as slots change, in place of `ranges`.
+    book: SpanBook<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Which of the two the passes keep (a change starts afresh).
+    incremental: bool,
     // Last refresh frame and covered interval for throttled, unwatched copies.
-    unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched: std::collections::HashMap<u64, (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges(Vec::new()), book: SpanBook::default(), incremental: false, unwatched: Default::default() }
+    }
+}
+
+/// Whether the heap buffer pass keeps each host copy's span up to date as
+/// the slots that show it change ([`SpanBook`]), instead of making the spans
+/// again from the ranges of all slots at every pass (72,000 slots, 4,400
+/// copies; `VICTORY_HEAP_SWEEP_INCREMENTAL=1`, off by default; `VICTORY_AB`
+/// turns it on and off while the title runs: a change makes the next pass
+/// one over all slots, as the first is).
+///
+/// From crossducking/RAZDA4A-XEN dev 3609aa7 (draw.rs `BufferSweep`,
+/// `CopySpans`): the spans part only. Their passing over unchanged slots
+/// of the round (`quick_record_matches`) needs the generations of records
+/// (`ENTRY_GENS`), which we do not have: every slot is still looked at
+/// again once in [`HEAP_ROUND`] passes. The spans are those of all the
+/// slots, as before (`span_book_tests`). Not measured here.
+fn sweep_incremental() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_SWEEP_INCREMENTAL") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SWEEP_INCREMENTAL"))
+}
+
+/// One host copy's slots and the span they cover, kept as they change
+/// ([`SpanBook`]).
+struct CopySpans<T> {
+    copy: T,
+    /// Slot: the range it reads.
+    slots: crate::host::ByCopy<(u64, u64)>,
+    /// The union of the ranges, unless `stale`.
+    span: (u64, u64),
+    /// A range at an edge of `span` went or shrank: made again from the
+    /// slots when asked.
+    stale: bool,
+}
+
+impl<T> CopySpans<T> {
+    fn new(copy: T) -> Self {
+        CopySpans { copy, slots: Default::default(), span: (u64::MAX, 0), stale: false }
+    }
+
+    /// Whether the span just became stale.
+    fn insert(&mut self, slot: u32, from: u64, to: u64) -> bool {
+        let before = self.slots.insert(slot as usize, (from, to));
+        if self.stale {
+            return false;
+        }
+        if let Some((f, t)) = before
+            && (f == self.span.0 || t == self.span.1)
+            && (from > f || to < t)
+        {
+            self.stale = true;
+            return true;
+        }
+        self.span = (self.span.0.min(from), self.span.1.max(to));
+        false
+    }
+
+    /// Whether no slot is left, and whether the span just became stale.
+    fn remove(&mut self, slot: u32) -> (bool, bool) {
+        let Some((f, t)) = self.slots.remove(&(slot as usize)) else {
+            return (self.slots.is_empty(), false);
+        };
+        if self.slots.is_empty() {
+            (self.span, self.stale) = ((u64::MAX, 0), false);
+            return (true, false);
+        }
+        if !self.stale && (f == self.span.0 || t == self.span.1) {
+            self.stale = true;
+            return (false, true);
+        }
+        (false, false)
+    }
+
+    fn refresh(&mut self) {
+        if std::mem::take(&mut self.stale) {
+            self.span = self.slots.values().fold((u64::MAX, 0), |(lo, hi), &(f, t)| (lo.min(f), hi.max(t)));
+        }
+    }
+}
+
+/// What each slot reads (a copy by key, a range), and per copy the span of
+/// its slots, kept as slots change ([`sweep_incremental`]): a change touches
+/// its slot's copies only.
+struct SpanBook<T> {
+    slots: Vec<Option<(usize, u64, u64)>>,
+    /// The pass a slot was last given in ([`SpanBook::forget_part`]).
+    seen: Vec<u64>,
+    copies: crate::host::ByCopy<CopySpans<T>>,
+    stale: Vec<usize>,
+    views: u32,
+}
+
+impl<T> Default for SpanBook<T> {
+    fn default() -> Self {
+        SpanBook { slots: Vec::new(), seen: Vec::new(), copies: Default::default(), stale: Vec::new(), views: 0 }
+    }
+}
+
+impl<T> SpanBook<T> {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.seen.clear();
+        self.copies.clear();
+        self.stale.clear();
+        self.views = 0;
+    }
+
+    /// Slot `slot` reads `range` (copy key, copy, from, to), found in pass
+    /// `pass`.
+    fn set(&mut self, slot: u32, range: Option<(usize, T, u64, u64)>, pass: u64) {
+        let i = slot as usize;
+        if i >= self.slots.len() {
+            if range.is_none() {
+                return;
+            }
+            self.slots.resize(i + 1, None);
+            self.seen.resize(i + 1, 0);
+        }
+        self.seen[i] = pass;
+        let before = self.slots[i];
+        let now = range.as_ref().map(|(k, _, f, t)| (*k, *f, *t));
+        if before == now {
+            return;
+        }
+        if let Some((key, ..)) = before
+            && now.is_none_or(|n| n.0 != key)
+            && let Some(copy) = self.copies.get_mut(&key)
+        {
+            match copy.remove(slot) {
+                (true, _) => {
+                    self.copies.remove(&key);
+                }
+                (false, true) => self.stale.push(key),
+                _ => {}
+            }
+        }
+        match range {
+            Some((key, copy, from, to)) => {
+                if self.copies.entry(key).or_insert_with(|| CopySpans::new(copy)).insert(slot, from, to) {
+                    self.stale.push(key);
+                }
+                self.views += u32::from(before.is_none());
+            }
+            None => self.views -= 1,
+        }
+        self.slots[i] = now;
+    }
+
+    /// The slots of one of `parts` parts that were not given in pass
+    /// `pass` read nothing any more.
+    fn forget_part(&mut self, part: u32, parts: u32, pass: u64) {
+        let gone: Vec<u32> = (part as usize..self.slots.len())
+            .step_by(parts as usize)
+            .filter(|&i| self.slots[i].is_some() && self.seen[i] != pass)
+            .map(|i| i as u32)
+            .collect();
+        for slot in gone {
+            self.set(slot, None, pass);
+        }
+    }
+
+    /// Each copy and the span its slots cover.
+    fn spans(&mut self) -> impl Iterator<Item = (&T, u64, u64)> {
+        for key in self.stale.drain(..) {
+            if let Some(copy) = self.copies.get_mut(&key) {
+                copy.refresh();
+            }
+        }
+        self.copies.values().map(|c| (&c.copy, c.span.0, c.span.1))
+    }
+}
+
+#[cfg(test)]
+mod span_book_tests {
+    use super::SpanBook;
+    use std::collections::HashMap;
+
+    /// Through random changes of slots (copy, range, nothing) and rounds of
+    /// forgetting, the book's spans are those made from all slots, and its
+    /// count of views is theirs.
+    #[test]
+    fn spans_kept_as_slots_change_are_those_of_all_slots() {
+        const SLOTS: u32 = 300;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut book: SpanBook<usize> = SpanBook::default();
+        let mut slots: Vec<Option<(usize, u64, u64)>> = vec![None; SLOTS as usize];
+        for pass in 1..=400u64 {
+            for _ in 0..next(40) {
+                let slot = next(u64::from(SLOTS)) as u32;
+                let range = (next(5) != 0).then(|| {
+                    let from = next(1000);
+                    (next(12) as usize, from, from + 1 + next(300))
+                });
+                book.set(slot, range.map(|(k, f, t)| (k, k, f, t)), pass);
+                slots[slot as usize] = range;
+            }
+            if pass % 3 == 0 {
+                // A round's part: what was not given this pass goes.
+                let part = (pass / 3 % 4) as u32;
+                for (i, s) in slots.iter_mut().enumerate() {
+                    if i as u32 % 4 == part && book.seen.get(i) != Some(&pass) {
+                        *s = None;
+                    }
+                }
+                book.forget_part(part, 4, pass);
+            }
+            let mut want: HashMap<usize, (u64, u64)> = HashMap::new();
+            for &(k, f, t) in slots.iter().flatten() {
+                let s = want.entry(k).or_insert((f, t));
+                *s = (s.0.min(f), s.1.max(t));
+            }
+            let views = slots.iter().flatten().count() as u32;
+            let got: HashMap<usize, (u64, u64)> = book.spans().map(|(k, f, t)| (*k, (f, t))).collect();
+            assert_eq!(got, want, "pass {pass}");
+            assert_eq!(book.views, views, "pass {pass}");
+        }
+        book.clear();
+        assert_eq!(book.spans().count(), 0);
     }
 }
 
@@ -1250,7 +1529,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let incremental = sweep_incremental();
+    if kept.incremental != incremental {
+        // The other way's record is not up to date: all slots afresh.
+        (kept.incremental, kept.passes) = (incremental, 0);
+    }
+    let BufferSweep { passes, ranges, book, unwatched, .. } = &mut *kept;
     let changed = host.buffer_changes();
     // The slots looked at again for no write are a part of them at every
     // pass, each slot at every sixteenth: all at once was some 115 ms on a
@@ -1258,18 +1542,24 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // run record-1: 11 ms a pass in the lines without such a pass, 22 in
     // those of ten frames with one).
     let all = *passes == 0;
+    let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+    let round = (part, parts);
     let slots = if all {
         ranges.0.clear();
+        book.clear();
         host.buffer_slots()
     } else {
-        // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        // The written ones, and this pass's part of the others. (Kept as
+        // they change: the part's slots not looked at go below.)
+        if !incremental {
+            ranges.forget_part(part, parts);
+        }
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         slots
     };
     *passes += 1;
+    let pass = *passes;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1332,7 +1622,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
-        ranges.set(index, range);
+        if incremental {
+            book.set(index, range.map(|(shadow, from, to)| (std::sync::Arc::as_ptr(&shadow) as usize, shadow, from, to)), pass);
+        } else {
+            ranges.set(index, range);
+        }
+    }
+    if incremental && !all {
+        book.forget_part(round.0, round.1, pass);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
@@ -1340,16 +1637,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let (spans, views): (Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, u32) = if incremental {
+        let views = book.views;
+        (book.spans().map(|(shadow, from, to)| (shadow.clone(), from, to)).collect(), views)
+    } else {
+        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+        let mut views = 0u32;
+        for (shadow, from, to) in ranges.ranges() {
+            views += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        }
+        (spans.into_values().collect(), views)
+    };
+    let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1362,8 +1665,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
     let mut found = Vec::with_capacity(spans.len());
-    let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
+    let mut next_unwatched: std::collections::HashMap<u64, (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>> =
+        std::collections::HashMap::default();
+    for (shadow, from, to) in &spans {
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1563,17 +1867,24 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        // (Held until the views are recorded: `crate::host::cpu_views_held`.)
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        let count = rtvs.len().min(8);
+        for (h, v) in handles.iter_mut().zip(&rtvs) {
+            *h = v.handle;
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                count as u32,
+                (count > 0).then_some(handles.as_ptr()),
                 false,
-                dsv.as_ref().map(std::ptr::from_ref),
+                dsv.as_ref().map(|v| std::ptr::from_ref(&v.handle)),
             )
         };
+        drop((rtvs, dsv));
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -1827,7 +2138,29 @@ impl State {
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+    /// As [`State::prepare_for_once`], with the depth planes due given their
+    /// twins' contents first (`VICTORY_PLANE_NOW`, [`State::planes_due`]).
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let done = self.prepare_for_once(list, indexed, mesh);
+        if done && self.planes_due(list) {
+            return self.prepare_for_once(list, indexed, mesh);
+        }
+        done
+    }
+
+    /// (`VICTORY_PLANE_NOW`) After a bind: records the passes of the depth
+    /// planes this draw or dispatch would find behind their twins
+    /// ([`HostList::planes_now`]) and sets the title's state again; true
+    /// then, and the caller binds anew. From Op-lite/victory-scarlett 183ac80.
+    fn planes_due(&mut self, list: &HostList) -> bool {
+        if !list.planes_now() {
+            return false;
+        }
+        self.replay(list);
+        true
+    }
+
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3806,7 +4139,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -3849,7 +4182,7 @@ impl State {
             self.host_roots[1] = 0;
         }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && crate::ambient::on_for(role)
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -4762,7 +5095,29 @@ impl State {
                 let was = (listed.ready, listed.tabled);
                 if let Some(kind) = kind {
                     let tested = TESTED_DEPTH.get();
-                    if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                    // (`VICTORY_LIST_ALIAS_EXACT`) A view of an aliased
+                    // texture is not known ready by the epoch: its copy
+                    // follows the source's writes (`crate::texture::alias`).
+                    let alias_view = (kind == ResourceType::Srv
+                        && listed.ready.0 == list.epoch()
+                        && listed.ready.1 == tested.0
+                        && list_alias_exact())
+                    .then(|| crate::descriptor::host::listed_view(recording, words))
+                    .flatten()
+                    .filter(aliased_view);
+                    if let Some(view) = alias_view {
+                        let (epoch, steps) = (list.epoch(), list.deferred_steps());
+                        TESTED_DEPTH.set((tested.0, false));
+                        readable(list, kind, &view);
+                        let depth = TESTED_DEPTH.get().1;
+                        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                        LIST_ALIAS[0].fetch_add(1, Ordering::Relaxed);
+                        if list.epoch() != epoch || list.deferred_steps() != steps {
+                            // The skip would have read stale texels.
+                            LIST_ALIAS[1].fetch_add(1, Ordering::Relaxed);
+                            listed.ready = (list.epoch(), tested.0, depth);
+                        }
+                    } else if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                         if listed.ready.2 {
                             TESTED_DEPTH.set((tested.0, true));
                         }
@@ -5609,7 +5964,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true)),
             _ => false,
         };
         part.next(6);
@@ -5663,7 +6018,7 @@ impl State {
             // The stand-in's other programs are left as they were here.
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && role.holds()
-                && crate::ambient::on()
+                && crate::ambient::on_for(role)
                 && self.ambient(list, p, role)
             {
                 self.host_pipeline = 0;

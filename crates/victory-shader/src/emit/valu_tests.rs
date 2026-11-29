@@ -2431,6 +2431,66 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
     }
 }
 
+/// `VICTORY_LEGACY_MUL_PLAIN=1`: the three legacy multiplies are written as
+/// the plain ones are, to the byte, with and without the forms for RDNA;
+/// without it they are not, and take more.
+#[test]
+fn legacy_multiplies_are_written_plain_when_asked() {
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    // (legacy, plain): v_mul, v_mac (into v0, which holds `c` first), v_mad.
+    let into_v0 = vop1(0x001, 0, c);
+    let pairs: [(&str, Vec<u32>, Vec<u32>); 3] = [
+        ("mul", vop3(0x107, 0, a, b, 0).to_vec(), vop3(0x108, 0, a, b, 0).to_vec()),
+        ("mac", [vec![into_v0], vop3(0x106, 0, a, b, 0).to_vec()].concat(), [vec![into_v0], vop3(0x11F, 0, a, b, 0).to_vec()].concat()),
+        ("mad", vop3(0x140, 0, a, b, c).to_vec(), vop3(0x141, 0, a, b, c).to_vec()),
+    ];
+    let was = (lower::TEST_RDNA.get(), lower::TEST_LEGACY_MUL_PLAIN.get());
+    for bits in [0, super::rdna::ALL] {
+        lower::TEST_RDNA.set(Some(bits));
+        for (name, legacy, plain) in &pairs {
+            lower::TEST_LEGACY_MUL_PLAIN.set(Some(false));
+            let guarded = build_valu_cs(legacy).dxil;
+            let wanted = build_valu_cs(plain).dxil;
+            lower::TEST_LEGACY_MUL_PLAIN.set(Some(true));
+            let asked = build_valu_cs(legacy).dxil;
+            // The plain instruction itself is written as before.
+            assert_eq!(build_valu_cs(plain).dxil, wanted, "{name} (rdna {bits}): the plain one changed");
+            assert_ne!(guarded, wanted, "{name} (rdna {bits}): no guard to drop");
+            assert!(asked.len() < guarded.len(), "{name} (rdna {bits}): {} bytes, guarded {}", asked.len(), guarded.len());
+            assert_eq!(asked.len(), wanted.len(), "{name} (rdna {bits}): not the plain one's size");
+            assert_eq!(asked, wanted, "{name} (rdna {bits}): not written as the plain one");
+        }
+    }
+    lower::TEST_RDNA.set(was.0);
+    lower::TEST_LEGACY_MUL_PLAIN.set(was.1);
+}
+
+/// `VICTORY_LEGACY_MUL_PLAIN=1` on a device: ordinary products are what they
+/// were; a zero times an infinity or a NaN is a NaN where the legacy rule
+/// gave +0 (what the switch gives up).
+#[test]
+fn legacy_multiplies_written_plain_give_ieee_products() {
+    let was = lower::TEST_LEGACY_MUL_PLAIN.replace(Some(true));
+    let shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    lower::TEST_LEGACY_MUL_PLAIN.set(was);
+    let f = f32::to_bits;
+    // (a, b, the product; `None`: a NaN.)
+    let cases: &[(u32, u32, Option<u32>)] = &[
+        (f(1.5), f(-4.0), Some(f(-6.0))),
+        (f(3.0), f(0.5), Some(f(1.5))),
+        (f(0.0), f(7.0), Some(f(0.0))),
+        (f(-0.0), f(7.0), Some(f(-0.0))),
+        (f(0.0), f(f32::INFINITY), None),
+        (f(f32::NAN), f(0.0), None),
+        (f(f32::NEG_INFINITY), f(-0.0), None),
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b, _)| [a, b, 0, 0]).collect();
+    run_cases(&shader, &inputs, |backend, i, inp, got| match cases[i].2 {
+        Some(want) => assert_eq!(got, want, "{backend}: plain legacy mul of {:#010x} and {:#010x}", inp[0], inp[1]),
+        None => assert!(f32::from_bits(got).is_nan(), "{backend}: {:#010x} x {:#010x} = {got:#010x}, not a NaN", inp[0], inp[1]),
+    });
+}
+
 #[test]
 fn v_mul_legacy_f32_treats_denormals_as_zero() {
     // v_mul_legacy_f32 v0, v1, v2 (VOP2 opcode 0x007 in its VOP3 encoding)

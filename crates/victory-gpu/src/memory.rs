@@ -211,6 +211,21 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Host view heap `key` (its address) is let go of: its run of views goes,
+/// so that a heap made later at that address sets aside its own
+/// (`descriptor::release_heap_memory`).
+pub(crate) fn release_heap(key: usize) {
+    if let Some(m) = &mut *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) {
+        m.heaps.remove(&key);
+    }
+}
+
+/// Whether host view heap `key` has a run of views.
+#[cfg(test)]
+pub(crate) fn has_heap(key: usize) -> bool {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.heaps.contains_key(&key))
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -360,7 +375,21 @@ impl Memory {
             return true;
         }
         // Small title buffers in it: what the builder stores in them comes
-        // back, so title memory itself.
+        // back, so title memory itself. In driver-mapped unified memory
+        // (`crate::um`, from VIctory-xmem `memory.rs`) the buffer in place
+        // is that memory: no window needed.
+        if crate::um::placeable(start, PAGE)
+            && crate::shadow::small_buffer_in(start, PAGE, BACK)
+            && let Some(shadow) = crate::shadow::find(start, PAGE).filter(|s| s.in_place())
+        {
+            // (from the buffer's start, as above: `Shadow::offset`)
+            let within = shadow.offset(start);
+            let Some(n) = self.number(shadow) else {
+                return false;
+            };
+            fill(self.entry(page), n, within);
+            return true;
+        }
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
             if let Some(shadow) = crate::shadow::by_address(start, PAGE)
                 && let Some(n) = self.number(shadow)

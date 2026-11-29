@@ -298,6 +298,11 @@ fn unlazy(at: usize) -> bool {
 /// the caller maps as before. `who`: whose view, for the counts (`None`:
 /// what stays of a soft view that was cut).
 pub(super) fn note(physical: &mut Physical, base: usize, len: usize, slice: &Slice, who: Option<Soft>) -> bool {
+    // Driver memory (`victory_gpu::um`) must be shown where the title
+    // sees it for the card to read it there: mapped, not kept in the books.
+    if slice.section.um.is_some() {
+        return false;
+    }
     // The pages are committed now, as mapping a view commits them: the GPU
     // side reads them through our view of the section ([`read`]), and a
     // page nothing wrote yet must read as zeros there, not fault.

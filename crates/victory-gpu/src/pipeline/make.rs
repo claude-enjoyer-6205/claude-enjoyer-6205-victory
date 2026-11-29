@@ -666,6 +666,7 @@ fn workers() -> bool {
                 .name(format!("victory-pipelines-{i}"))
                 .stack_size(victory_shader::emit::PIPELINE_STACK)
                 .spawn(move || {
+                    crate::cores::stay_off_submit_core();
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).

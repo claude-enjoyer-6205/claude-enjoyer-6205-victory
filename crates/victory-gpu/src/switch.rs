@@ -42,6 +42,68 @@ macro_rules! toggled {
     }};
 }
 
+/// A switch that is off unless its variable is set and not `0` ([`on`]), read
+/// once; with `VICTORY_AB` naming it (diagnostics builds, `crate::ab`), on and
+/// off while the title runs. [`toggled`] for the ones that are on by default.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! opted {
+    ($name:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok(std::env::var_os($name).is_some_and(|v| v != "0")),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os($name).is_some_and(|v| v != "0"))
+        }
+    }};
+}
+
+/// [`opted`] for a switch `VICTORY_AB` turns on and off in every build, release
+/// too (after zocram4cc/victory-linux-perf b184defc1): one that needs nothing
+/// done when it changes (the release build's phases call no handler).
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! opted_live {
+    ($name:literal) => {{
+        static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+        match BIT.get_or_init(|| match $crate::ab::bit($name) {
+            Some(bit) => Err(bit),
+            None => Ok(std::env::var_os($name).is_some_and(|v| v != "0")),
+        }) {
+            Ok(on) => *on,
+            Err(bit) => $crate::ab::on(*bit),
+        }
+    }};
+}
+
+/// As [`opted_live`], but on unless its variable is `0`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! toggled_live {
+    ($name:literal) => {{
+        static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+        match BIT.get_or_init(|| match $crate::ab::bit($name) {
+            Some(bit) => Err(bit),
+            None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+        }) {
+            Ok(on) => *on,
+            Err(bit) => $crate::ab::on(*bit),
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

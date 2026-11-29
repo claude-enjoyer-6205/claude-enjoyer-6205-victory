@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, ResetWriteWatch, SEC_COMMIT,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -78,13 +78,18 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// title memory there, and its ray-tracing structures must be (
 /// the title's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
+///
+/// With driver-mapped unified memory (`VICTORY_UNIFIED=1`,
+/// `victory_gpu::um`) inside the space the driver takes
+/// (`victory_gpu::um::SPACE`), as in VIctory-xmem.
 fn address_range(flags: u64) -> (usize, usize) {
+    let space = unified().then_some(victory_gpu::um::SPACE);
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
-        _ => return (0, u32::MAX as usize),
+        _ => return (space.map_or(0, |s| s.0), u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    (1 << 32, ((1 << bits) - 1).min(space.map_or(usize::MAX, |s| s.1 - 1)))
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -134,7 +139,26 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() && arena::holds(base as usize) {
         return arena::commit(base as usize, size, kind, protect);
     }
-    let carved = if base.is_null() && !placeholder && flags & ADDRESS_32BIT == 0 {
+    // Driver-mapped unified memory (`VICTORY_UNIFIED=1`, from VIctory-xmem
+    // `xmem.rs`): a commit at an address of our choosing is backed by the
+    // driver's memory ([`back`]); it and a placeholder reservation are
+    // stretches of whole cells the driver takes (`victory_gpu::um::span`).
+    let backed = unified()
+        && !placeholder
+        && base.is_null()
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && protect == PAGE_READWRITE
+        && size >= PAGE
+        && size.is_multiple_of(4096);
+    let reserved = unified() && placeholder;
+    let spanned = base.is_null() && (backed || reserved);
+    let asked_size = size;
+    let size = if spanned { size.next_multiple_of(victory_gpu::um::CELL) } else { size };
+    if spanned {
+        requirements.Alignment = victory_gpu::um::CELL;
+    }
+    let carved = if base.is_null() && !placeholder && !spanned && flags & ADDRESS_32BIT == 0 {
         arena::alloc(size, kind, protect, asked, requirements.Alignment, lowest, highest)
     } else {
         None
@@ -205,6 +229,13 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && spanned {
+        victory_gpu::um::span(at as usize, size);
+    }
+    if !at.is_null() && backed {
+        back(at as usize, asked_size.next_multiple_of(4096), asked & 0x400 != 0);
+    }
+    let size = asked_size;
     // Write-combined (the console's 0x400): memory the title's CPU writes
     // and does not read (`VICTORY_WC_NO_BACK`, victory-gpu `wc`).
     if !at.is_null() && asked & 0x400 != 0 {
@@ -215,12 +246,59 @@ pub extern "system" fn XMemVirtualAlloc(
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        // Driver-mapped unified memory: that reservation is a stretch of
+        // title addresses too (`VICTORY_UNIFIED_LOW_HEAP`, [`low_heap`]).
+        // Only a placeholder: nothing but views is shown in one, and each
+        // view is the driver's (`show_unified`) or told as `um::foreign`.
+        if unified() && low_heap() && kind & MEM_RESERVE_PLACEHOLDER != 0 && (at as usize).is_multiple_of(PAGE) && size >= PAGE {
+            let bytes = size / PAGE * PAGE;
+            victory_gpu::um::span(at as usize, bytes);
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                mb = bytes >> 20,
+                "unified memory: the title's 32-bit graphics heap is a stretch of the driver's (VICTORY_UNIFIED_LOW_HEAP=1)"
+            );
+        }
     }
     note_protection(asked, kind, flags, at as usize, size);
     if !at.is_null() && census::on() {
         census::allocated(at as usize, size, asked, kind, flags);
     }
     at
+}
+
+/// Committed memory [`back`]ed by the driver: base, bytes and pool.
+static BACKED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// Backs committed memory `[at, at + size)` with a pool of the driver's
+/// (`victory_gpu::um`); where the driver gives none, unified memory stops
+/// taking more (`refuse`) and the memory stays the host's, copied as before.
+fn back(at: usize, size: usize, combined: bool) {
+    let Some((id, _)) = victory_gpu::um::pool(size as u64, combined) else {
+        tracing::warn!(at = format_args!("{at:#x}"), size, "unified memory: no pool for committed graphics memory; copies there as before");
+        victory_gpu::um::refuse();
+        return;
+    };
+    if !victory_gpu::um::alias(id, 0, size, at) {
+        tracing::warn!(at = format_args!("{at:#x}"), size, "unified memory: committed graphics memory not shown by the driver; copies there as before");
+        victory_gpu::um::pool_gone(id);
+        victory_gpu::um::refuse();
+        return;
+    }
+    // The driver mapped its pages over the range: the host's write watch is
+    // started again on them.
+    // SAFETY: the range just allocated.
+    unsafe { ResetWriteWatch(at as *const c_void, size) };
+    BACKED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (size, id));
+}
+
+/// What [`back`] did at `at` goes (the memory is being released).
+fn unback(at: usize) {
+    let Some((size, id)) = BACKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
+        return;
+    };
+    victory_gpu::um::unalias(at, size);
+    victory_gpu::um::pool_gone(id);
 }
 
 /// The in-place census of the title's memory calls (`VICTORY_INPLACE_PROBE`,
@@ -566,6 +644,26 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    // Driver-mapped unified memory (`VICTORY_UNIFIED=1`): a block of a page
+    // or more is a reservation of its own backed by the driver, marked
+    // [`UNIFIED_BLOCK`] in its header (VIctory-xmem).
+    if attributes & ALLOC_32BIT == 0 && unified() && size >= PAGE {
+        let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+        if align <= victory_gpu::um::CELL
+            && let Some(total) = size.checked_add(align)
+        {
+            let block = allocate_unified(total);
+            if !block.is_null() {
+                // SAFETY: the block holds `align` bytes (at least the header)
+                // and then `size`.
+                unsafe {
+                    let user = block.cast::<u8>().add(align);
+                    user.sub(HEADER).cast::<[usize; 2]>().write([UNIFIED_BLOCK, align]);
+                    return user.cast();
+                }
+            }
+        }
+    }
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -617,6 +715,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if size == UNIFIED_BLOCK {
+            let block = user.sub(align);
+            victory_gpu::title_memory_freed(block as usize, 0);
+            unback(block as usize);
+            victory_gpu::um::span_gone(block as usize);
+            VirtualFree(block.cast(), 0, MEM_RELEASE);
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -636,8 +742,112 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// The handle a section of driver memory (`victory_gpu::um`) goes by: no
+/// host section, this or'ed with its pool.
+const UNIFIED_HANDLE: usize = 0x7556_0000_0000;
+
+/// [`XMemAllocDefault`]'s header mark of a block of driver memory.
+const UNIFIED_BLOCK: usize = usize::MAX;
+
+/// Whether driver-mapped unified memory is on (`VICTORY_UNIFIED=1` or `auto` and a
+/// patched driver; `victory_gpu::um::on`).
+fn unified() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(victory_gpu::um::on);
+    *ON
+}
+
+/// Whether, with driver-mapped unified memory, the title's 32-bit graphics
+/// heap is told to `victory_gpu::um` as a stretch of title addresses
+/// (`VICTORY_UNIFIED_LOW_HEAP`, on by default; `0`: as before). Read once:
+/// the reservation is made at the title's start.
+///
+/// The title reserves that heap (185 MB below 4 GiB in Grand Theft Auto VI)
+/// with kind 0x42000, without the 64 KiB page bits, so `XMemVirtualAlloc`
+/// did not take it for a placeholder of physical pages and never told
+/// `um::span` of it. Its pages were the driver's and shown there
+/// (`show_unified`), but `um::place_for` found the range "outside the
+/// unified stretches" and the title buffer over all of it (174 MB, the one
+/// the title's shaders write most) became a host copy in the card's memory:
+/// in runs um-on/um-on2 of 2026-11-28 that copy had 5,582 pieces compared on
+/// the card and 55 fetched a frame, the landing thread waited 22-25 ms a
+/// frame for those fetches ("copying back"; 2-5 ms with the page pool, which
+/// has the same buffer in place) and 16 MB a frame went up to it in 8,208
+/// ranges. Not measured with the switch on.
+fn low_heap() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_UNIFIED_LOW_HEAP").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Unmaps what shows `[at, at + len)`, which becomes a placeholder again:
+/// a view of a section, or (`unified`) driver memory shown there.
+fn hide(at: usize, len: usize, unified: bool) -> bool {
+    if unified {
+        victory_gpu::um::unalias(at, len);
+        // SAFETY: committed memory of ours (`show_unified`), a placeholder again.
+        return unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
+    }
+    victory_gpu::um::foreign_gone(at, len);
+    // SAFETY: a view we mapped; it becomes a placeholder again.
+    unsafe {
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void },
+            MEM_PRESERVE_PLACEHOLDER,
+        ) != 0
+    }
+}
+
+/// [`show_with`] for a section of driver memory: the placeholder is
+/// committed (an address range the host knows), then the driver shows pool
+/// `id` from page `index` on over it.
+fn show_unified(base: usize, len: usize, id: u32, index: usize, own: bool) -> bool {
+    let commit = || {
+        // SAFETY: replaces a placeholder only.
+        counted(Call::Map, || unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base as *const c_void,
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        })
+    };
+    let mut at = if own { commit() } else { std::ptr::null_mut() };
+    if at as usize != base {
+        split(base, len);
+        at = commit();
+    }
+    if at as usize != base {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            len,
+            error = %std::io::Error::last_os_error(),
+            "mapping unified pages failed (not a placeholder?)"
+        );
+        return false;
+    }
+    if !victory_gpu::um::alias(id, (index * PAGE) as u64, len, base) {
+        tracing::warn!(address = format_args!("{base:#x}"), len, "unified pages not shown by the driver");
+        // SAFETY: committed just now, a placeholder again.
+        unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        return false;
+    }
+    let mut old = 0;
+    // SAFETY: the range committed above.
+    if unsafe { VirtualProtect(base as *const c_void, len, PAGE_READWRITE, &mut old) } == 0 {
+        tracing::warn!(address = format_args!("{base:#x}"), len, error = %std::io::Error::last_os_error(), "unified pages not opened to the title");
+    }
+    true
+}
+
 struct Section {
     handle: HANDLE,
+    /// Driver memory (`victory_gpu::um`): its pool; `handle` is then no
+    /// host section ([`UNIFIED_HANDLE`]).
+    um: Option<u32>,
     pages: usize,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
@@ -662,7 +872,7 @@ impl Section {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        if (!*ON && self.um.is_none()) || index + n > self.pages {
             return None;
         }
         let base = *self.window.get_or_init(|| {
@@ -730,6 +940,13 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // Driver memory: its window is the driver's mapping, which goes with
+        // the pool.
+        if let Some(id) = self.um {
+            victory_gpu::title_memory_section_gone(self.handle as usize);
+            victory_gpu::um::pool_gone(id);
+            return;
+        }
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -781,6 +998,50 @@ impl Physical {
 struct Pages {
     next_page: usize,
     pages: HashMap<usize, Slice>,
+}
+
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last given while they fit the title's 21 bits (as before), then the
+    /// lowest run of `n` freed ones. `None` if there is no such run.
+    /// Driver-mapped pages (`VICTORY_UNIFIED`) are numbered here like the
+    /// sections' pages, so both get it.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES)?;
+        let end = self.next_page.checked_add(len);
+        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
+
+/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
+/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
+/// (sorted).
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
 }
 
 /// Where the title sees its pages: [`Physical::views`] the other way.
@@ -899,8 +1160,8 @@ impl Drop for Held {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -927,11 +1188,25 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    // Driver-mapped unified memory (`VICTORY_UNIFIED=1`): the pages are a
+    // pool of the driver's, mapped where the title maps them
+    // ([`show_unified`]); where the driver gives none, a section as below.
+    let wanted = unified();
+    let unified = if wanted { victory_gpu::um::pool(size as u64, false) } else { None };
+    if wanted && unified.is_none() {
+        victory_gpu::um::refuse();
+    }
+    if wanted {
+        tracing::info!(mb = size >> 20, flags = format_args!("{flags:#x}"), unified = unified.is_some(), "XMemAllocatePhysicalPages");
+    }
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
     // SAFETY: plain section creation.
-    let handle = unsafe {
+    let handle = if let Some((id, _)) = unified {
+        (UNIFIED_HANDLE | id as usize) as HANDLE
+    } else {
+        unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
@@ -944,6 +1219,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             size as u32,
             std::ptr::null(),
         )
+        }
     };
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
@@ -964,15 +1240,29 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    if let Some((_, window)) = unified {
+        victory_gpu::title_memory_section_window(handle as usize, window);
+    }
     let section = Arc::new(Section {
         handle,
+        um: unified.map(|u| u.0),
         pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        // Driver memory: its window is the driver's mapping, all committed.
+        window: unified.map_or_else(std::sync::OnceLock::new, |u| std::sync::OnceLock::from(u.1)),
+        committed: (0..n.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(if unified.is_some() { u64::MAX } else { 0 }))
+            .collect(),
     });
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        // The title keeps 21 bits of a number (`FRAMES`).
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        // SAFETY: checked non-null. The section (or the driver's pool) goes
+        // with `section`.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -2048,6 +2338,8 @@ impl Drop for Busy {
 struct Op {
     at: usize,
     slice: Option<Slice>,
+    /// What is there to unmap is driver memory ([`hide`]).
+    had_unified: bool,
     /// A view of this page alone is there, to be unmapped.
     had: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
@@ -2056,21 +2348,14 @@ struct Op {
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op { at, slice, had_unified: false, had: false, own: false }
     }
 
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
         if self.had {
-            // SAFETY: a view we mapped; it becomes a placeholder again.
-            let gone = counted(Call::Unmap, || unsafe {
-                UnmapViewOfFile2(
-                    GetCurrentProcess(),
-                    MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut c_void },
-                    MEM_PRESERVE_PLACEHOLDER,
-                )
-            });
-            if gone == 0 {
+            let gone = counted(Call::Unmap, || hide(self.at, PAGE, self.had_unified));
+            if !gone {
                 return false;
             }
         }
@@ -2097,6 +2382,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
+                    op.had_unified = slice.section.um.is_some();
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -2261,7 +2547,7 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op { at: op.at, slice: op.slice.clone(), had_unified: op.had_unified, had: op.had, own: op.own };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -2517,6 +2803,9 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 /// [`show`]; `warn`: a refusal is logged (not when the caller tries
 /// another way next, [`map_run`]).
 fn show_with(base: usize, len: usize, slice: &Slice, own: bool, warn: bool) -> bool {
+    if let Some(id) = slice.section.um {
+        return show_unified(base, len, id, slice.index, own);
+    }
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -2555,6 +2844,8 @@ fn show_with(base: usize, len: usize, slice: &Slice, own: bool, warn: bool) -> b
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
+    // Not driver memory: unified memory leaves it to copies.
+    victory_gpu::um::foreign(base, len);
     true
 }
 
@@ -2669,17 +2960,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
             continue;
         }
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
-        if gone != 0 && at >= base && at + size <= end {
+        let gone = counted(Call::Unmap, || hide(at, size, slice.section.um.is_some()));
+        if gone && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
         if at < base {
@@ -2795,6 +3077,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     soft::materialize_for(address as usize, size, soft::Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        if kind & MEM_RELEASE != 0 {
+            unback(address as usize);
+            victory_gpu::um::span_gone(address as usize);
+        }
         victory_gpu::title_memory_freed(address as usize, size);
         if census::on() {
             census::freed(address as usize, size, kind);
@@ -2819,8 +3105,61 @@ extern "system" fn title_virtual_alloc(address: *mut c_void, size: usize, kind: 
     if !address.is_null() {
         soft::materialize_for(address as usize, size, soft::Touch::TitleCall);
     }
+    // Driver-mapped unified memory (`VICTORY_UNIFIED=1`): a plain commit at
+    // an address of the host's choosing is driver memory (VIctory-xmem).
+    let backed = unified()
+        && address.is_null()
+        && kind & MEM_COMMIT != 0
+        && kind & !(MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH | 0x10_0000) == 0
+        && protect == PAGE_READWRITE
+        && size >= PAGE;
+    if backed {
+        let at = allocate_unified(size);
+        if !at.is_null() {
+            return at;
+        }
+    }
     // SAFETY: the title's own arguments.
     unsafe { VirtualAlloc(address, size, kind, protect) }
+}
+
+/// Reserves (and with `kind`, commits) whole cells of the space driver
+/// memory takes (`victory_gpu::um::SPACE`); `low`: below 4 GiB.
+fn reserve_unified(size: usize, kind: u32, low: bool) -> *mut c_void {
+    let space = victory_gpu::um::SPACE;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: if low { space.0 } else { 1 << 32 } as *mut c_void,
+        HighestEndingAddress: (if low { u32::MAX as usize } else { space.1 - 1 }) as *mut c_void,
+        Alignment: victory_gpu::um::CELL,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a reservation at an address of the host's choosing; the
+    // parameter points at `requirements`, which outlives the call.
+    unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            size.next_multiple_of(victory_gpu::um::CELL),
+            kind,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    }
+}
+
+/// Committed memory of `size` bytes backed by the driver ([`back`]), in a
+/// stretch of its own; null if the host refuses.
+fn allocate_unified(size: usize) -> *mut c_void {
+    let at = reserve_unified(size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, false);
+    if !at.is_null() {
+        victory_gpu::title_memory_allocated(at as usize, size);
+        victory_gpu::um::span(at as usize, size.next_multiple_of(victory_gpu::um::CELL));
+        back(at as usize, size.next_multiple_of(4096), false);
+    }
+    at
 }
 
 pub(crate) fn module() -> HleModule {
@@ -3115,6 +3454,28 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
+        let mut table = Pages {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            pages: HashMap::new(),
+        };
+        // The last numbers that fit, as before.
+        assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        // Then the lowest free run, still packed into 21 bits.
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.take(usize::MAX), None);
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        assert_eq!(free_run([f(0), f(1), f(3)], FRAMES), Some(f(2)));
+        assert_eq!(free_run([f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run([f(0)], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
+        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //!   of the blocks they write and go to the runtime's own, but for the parts
 //!   that lie in guarded blocks.
 //! - [`store`]: a store that faults is done here, and the thread goes on
-//!   behind it (`VICTORY_STORE_BESIDE=1`; off unless asked for). Nothing of
+//!   behind it (on; `VICTORY_STORE_BESIDE=0`: off). Nothing of
 //!   the title's code is known ahead: the instruction is read where it
 //!   faulted, and one that is not understood opens the block as before. So
 //!   does a block's fifth store since it was taken, and one at a place in the
@@ -41,16 +41,19 @@ fn add(what: usize) {
 }
 
 /// A switch that is off unless its variable is `1` (or `VICTORY_AB` names it:
-/// on and off while the title runs).
+/// on and off while the title runs); with `, true`, on unless it is `0`.
 macro_rules! asked_for {
-    ($name:literal) => {{
+    ($name:literal) => {
+        asked_for!($name, false)
+    };
+    ($name:literal, $default:expr) => {{
         static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
         let asked = ASKED.get_or_init(|| {
             #[cfg(feature = "diagnostics")]
             if let Some(bit) = crate::ab::bit($name) {
                 return Err(bit);
             }
-            Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
+            Ok(std::env::var_os($name).map_or($default, |v| if $default { v != "0" } else { v == "1" }))
         });
         match *asked {
             Ok(on) => on,
@@ -75,13 +78,24 @@ fn stores_on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("VICTORY_STORE_BESIDE")
+    #[cfg(test)]
+    if let Some(on) = STORES_IN_TEST.get() {
+        return on;
+    }
+    // On unless `0`: in an in-process A/B at the test scene (25 phases, 13
+    // neighbour differences) 5.4 ms a frame faster (zocram4cc measured -3.2
+    // over two pairs on a discrete card). VICTORY_COPY_BESIDE stays off (+0.1).
+    asked_for!("VICTORY_STORE_BESIDE", true)
 }
 
 #[cfg(test)]
 thread_local! {
     /// Both, for this thread's writes.
     pub(crate) static ON_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stores beside the guards, for this thread's writes, whatever
+    /// `VICTORY_STORE_BESIDE` says: `Some(false)` for a test of the fault
+    /// that opens a block, `Some(true)` for one of the stores themselves.
+    pub(crate) static STORES_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The runtime's own `memcpy`, `memmove` and `memset`.

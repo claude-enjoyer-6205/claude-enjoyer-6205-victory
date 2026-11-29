@@ -427,6 +427,8 @@ enum MaskData {
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
 pub(super) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not every lane runs";
+/// A lane test of a constant mask where host lanes are not the console's.
+pub(super) const CONSTANT_MASK: Why = "a constant lane mask";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
@@ -1197,6 +1199,12 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`super::legacy_mul_plain`], for its thread only.
+    pub(super) static TEST_LEGACY_MUL_PLAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
@@ -1386,10 +1394,67 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
-/// `VICTORY_EARLY_DEPTH=0`: [`early_depth`] is never declared.
-fn early_depth_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+/// Which pixel programs that may test depth before they run ([`early_depth`]) are told to
+/// (`VICTORY_EARLY_DEPTH`). (vibr 34ceddaa6) Given to all of them, vibr's fork saw the opening's
+/// cutscene come out wrong (27 Nov: a white top black, a policeman's tattoos pink, darker
+/// scenes, the sea around the boat trembling) and gives it by default only to the programs named
+/// in `VICTORY_EARLY_DEPTH_FOR`. Here unset stays what it was (every program with the bit) until
+/// that is measured and looked at; `=named` is vibr's default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EarlyDepth {
+    /// `=0`: none, named or not.
+    Off,
+    /// `=named`: the programs named in `VICTORY_EARLY_DEPTH_FOR`
+    /// ([`super::with_early_depth_named`]); with none named, none.
+    Named,
+    /// `=rule`: the named ones and those [`early_depth_rule`] picks.
+    Rule,
+    /// Unset or anything else (`=1`): every program with the bit.
+    Wide,
+}
+
+fn early_depth_mode() -> EarlyDepth {
+    #[cfg(test)]
+    if let Some(mode) = TEST_EARLY_DEPTH.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<EarlyDepth> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_EARLY_DEPTH").as_deref() {
+        Ok("0") => EarlyDepth::Off,
+        Ok("named") => EarlyDepth::Named,
+        Ok("rule") => EarlyDepth::Rule,
+        _ => EarlyDepth::Wide,
+    })
+}
+
+/// Whether the console's early depth is declared for the pixel program being lowered:
+/// [`early_depth`] says it may be, and the mode ([`early_depth_mode`]) gives it to this one.
+/// `writes_uavs`: the program stores to or does atomics on views.
+fn early_depth_wanted(io: &StageIo, outputs: &[SigElement], writes_uavs: bool) -> bool {
+    let given = match early_depth_mode() {
+        EarlyDepth::Off => false,
+        EarlyDepth::Named => super::EARLY_DEPTH_NAMED.get(),
+        EarlyDepth::Rule => super::EARLY_DEPTH_NAMED.get() || early_depth_rule(io, writes_uavs),
+        EarlyDepth::Wide => true,
+    };
+    given && early_depth(io, outputs)
+}
+
+/// The programs `VICTORY_EARLY_DEPTH=rule` gives early depth to without being named: those that
+/// write views. Where the program neither writes views nor kills, testing before or after it
+/// gives the same picture, so the flag changes only the card's work there; where it kills, D3D's
+/// early test writes depth and stencil for the pixels it then kills, which is where the host and
+/// the console may part (not proven either way). Writing views is the one case where the late
+/// test is visibly wrong: the writes land for pixels the test then rejects (the glass prepass in
+/// the prison cell).
+pub(super) fn early_depth_rule(io: &StageIo, writes_uavs: bool) -> bool {
+    matches!(io, StageIo::Ps { .. }) && writes_uavs
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`early_depth_mode`], for its thread only.
+    pub(super) static TEST_EARLY_DEPTH: std::cell::Cell<Option<EarlyDepth>> = const { std::cell::Cell::new(None) };
 }
 
 /// (Scarlett) `VICTORY_D16_BITS` (default 1; =0 as before): d16 image loads and gathers
@@ -1530,6 +1595,43 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// Whether a program's constant table, read at offsets computed from the
+/// start of its code, holds only what follows the instructions, instead of
+/// the whole program from the lowest offset named
+/// (`VICTORY_CODE_TABLE_AFTER=1`; off by default). Upstream #2143, after
+/// crossducking/RAZDA4A-XEN dev 7e9c3b9 (`code_table_start`). Part of the
+/// translation: the shader cache keys on it when on, so it takes effect at
+/// start and cannot change in a run.
+///
+/// Off by default because what it buys is a smaller table (the
+/// instructions are no longer copied into the shader as constants), not a
+/// different value: a computed load that did read instruction bytes would
+/// read the table's last dword instead. Not measured here.
+pub fn code_table_after() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_AFTER").is_some_and(|v| v == "1"))
+}
+
+/// Where a program's constant table starts in its code
+/// ([`code_table_after`]): where its instructions end, unless a load at a
+/// fixed offset reads below that (then at `lowest`, the lowest offset any
+/// load or descriptor names). The constants follow the instructions, and a
+/// load at a computed offset reads them, not instruction bytes.
+fn code_table_start(p: &crate::ir::Program, addresses: &[crate::resource::Address], lowest: u32) -> u32 {
+    let code_end = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|i| i.machine.offset + 4 * i.machine.words.len())
+        .max()
+        .unwrap_or(0) as u32;
+    if addresses.iter().any(|a| a.dynamic.is_none() && a.offset < code_end) {
+        lowest
+    } else {
+        lowest.max(code_end & !3)
+    }
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -1542,14 +1644,14 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
-        if early_depth_on() && early_depth(&x.native.io, &x.outputs) {
-            s.flags |= flags::EARLY_DEPTH;
-        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        if early_depth_wanted(&x.native.io, &x.outputs, writes_uavs) {
+            s.flags |= flags::EARLY_DEPTH;
+        }
         let raw_typed_loads = raw_typed_loads_on()
             && x.native.stage == HwStage::Cs
             && writes_uavs
@@ -1905,7 +2007,7 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let first = self
+                let addresses: Vec<crate::resource::Address> = self
                     .x
                     .res
                     .scalar
@@ -1918,9 +2020,17 @@ impl<'a> Lower<'a> {
                         })
                     }))
                     .filter(|a| a.param == CODE)
+                    .collect();
+                let lowest = addresses
+                    .iter()
                     .map(|a| a.offset & !3)
                     .min()
                     .ok_or("a code table")?;
+                let first = if code_table_after() {
+                    code_table_start(self.x.p, &addresses, lowest)
+                } else {
+                    lowest
+                };
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -4262,8 +4372,14 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
     /// compare (whose result would depend on the host's denormal mode).
+    ///
+    /// With `VICTORY_LEGACY_MUL_PLAIN=1` a plain multiply, on any host
+    /// ([`super::legacy_mul_plain`]).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if super::legacy_mul_plain() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
@@ -4397,7 +4513,7 @@ impl<'a> Lower<'a> {
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
             Atom::Opaque(_) => Err("an opaque lane mask"),
-            Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Constant(_) => Err(CONSTANT_MASK),
         }
     }
 
@@ -12680,7 +12796,16 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            if !(e.done && self.s.pixel) {
+            // A pixel's colour export before its last one, under the same EXEC: the lanes
+            // outside it are killed at the last one (a lane of a live quad that runs on as a
+            // helper gets here too, [`crate::structure`]).
+            let same_as_done = self.s.pixel
+                && !e.done
+                && (i + 1..self.x.p.blocks[b].insts.len()).any(|k| {
+                    self.exports.get(&(b, k)).is_some_and(|d| d.done)
+                        && self.x.st.guards[b][k] == self.x.st.guards[b][i]
+                });
+            if !(e.done && self.s.pixel || same_as_done) {
                 return Err("a conditional export");
             }
             let t = self.s.m.bool(true);
@@ -13320,13 +13445,39 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A program's constant table starts after its instructions, unless a
+    /// load at a fixed offset reads below that (`VICTORY_CODE_TABLE_AFTER`;
+    /// after crossducking/RAZDA4A-XEN dev 7e9c3b9).
+    #[test]
+    fn the_code_table_starts_after_the_instructions() {
+        // s_nop 0, s_endpgm, then 1,000 dwords of constants.
+        let mut words = vec![0xBF80_0000, S_ENDPGM];
+        words.extend(0..1000u32);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let at = |offset: u32, dynamic: bool| resource::Address {
+            param: resource::CODE,
+            offset,
+            dynamic: dynamic.then_some(ir::Value(0)),
+        };
+        let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+        // A load at a computed offset from the code's start: the table is
+        // the constants only.
+        assert_eq!(code_table_start(&p, &[computed], 0), 8);
+        assert_eq!(code_table_start(&p, &[computed, fixed_after], 0), 8);
+        // A load at a fixed offset inside the instructions keeps the start.
+        assert_eq!(code_table_start(&p, &[computed, fixed_inside], 0), 0);
+        // Loads past the instructions only: from the lowest of them.
+        assert_eq!(code_table_start(&p, &[fixed_after], 12), 12);
+    }
 
     /// A 16-bit typed load takes the raw value only from a slot the host
     /// marked as having a raw twin of an integer view of 16-bit channels, as

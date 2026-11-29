@@ -31,14 +31,14 @@ Classes:
 
 | Class | Count |
 |---|---|
-| a, live | 308 |
-| b, diagnostic | 125 |
+| a, live | 309 |
+| b, diagnostic | 126 |
 | c, dead | 36 (10 removed on this branch, 26 left as candidates) |
 | d, superseded | 9 (4 removed on this branch) |
 | e, unknown | 0 |
-| **total** | **478** |
+| **total** | **480** |
 
-Of the 308 live switches, 63 are exposed by the settings crate and about 29
+Of the 309 live switches, 63 are exposed by the settings crate and about 29
 are set by the launcher. About 93 are on-by-default switches whose only job
 is `=0`: "as before", a rollback to the path a fix replaced. About 43 of the
 diagnostic ones only serve tests or benchmarks. Three names are not runtime
@@ -204,6 +204,68 @@ results are in [performance.md](performance.md), "Measured in this release".
 | `VICTORY_TABLE_CACHE_SLOTS` | gpu/src/table_cache.rs | 262144 (4096 to 4194304) | descriptors of the heap templates are kept in |
 | `VICTORY_TABLE_CACHE_KEY` | gpu/src/table_cache.rs | by first slot | `records`: templates found by a hash of the table's records; `views`: also with constant buffers alike |
 
+## Added for v2.0
+
+Switches added, or whose default changed, for v2.0. Defaults were read from
+the code. Measured results are in [performance.md](performance.md),
+"Measured for v2.0"; the picture fixes are described in
+[visual-fixes.md](visual-fixes.md). Rows for some of them are in the
+inventory below too.
+
+| Switch | Read at | Default | What it does |
+|---|---|---|---|
+| `VICTORY_AMBIENT_WITH_RT` | gpu/src/ambient.rs (setting `ambient_with_rt`, live) | on (`0`: off) | the diffuse light is raised while the structure builder runs too, at `ambient_level` |
+| `VICTORY_AMBIENT` | gpu/src/ambient.rs (setting `ambient_level`, live) | 0.3 (was 0.6) | the stand-in's level |
+| `VICTORY_REFLECT_WITH_RT` | gpu/src/ambient.rs (setting `reflect_with_rt`, live) | on (`0`: off) | the reflection holds, and the measuring of the light around they need, run while the structure builder runs |
+| `VICTORY_AMBIENT_REFLECT` | gpu/src/ambient.rs (setting `reflect_hold`, now live) | 2 | the most a reflection holds, times the light around |
+| `VICTORY_AMBIENT_REFLECT_SCREEN` | gpu/src/ambient.rs (setting `reflect_floor_hold`, now live) | 0.5 | the same for the screen-space resolve (floors, tables) |
+| `VICTORY_UNIFIED` | gpu/src/um.rs | off in the runtime; `1` exported by `tools/linux/play.sh` when the patched RADV is built | driver-mapped unified memory: `1` on if the driver passes the probe, `auto` the same but quiet, standing back for a `VICTORY_UMA` level ([unified-memory.md](unified-memory.md)) |
+| `VICTORY_UNIFIED_LOW_HEAP` | hle/src/modules/xmem.rs | on (`0`: off) | the title's 32-bit graphics heap is a stretch of the driver's |
+| `VICTORY_UNIFIED_OWN_BUFFERS` | gpu/src/um.rs | 1 (`2`: windows too, `0`: off) | a title buffer in place is a buffer of its own on the card |
+| `VICTORY_UNIFIED_CARD_COPIES` | gpu/src/host/place.rs | off (`1`: on) | title buffer copies into unified memory done by the card; not measured |
+| `VICTORY_UNIFIED_CHECK` | gpu/src/um.rs | 0 | MB a second of unified memory compared, card against title (a check, slow) |
+| `VICTORY_UNIFIED_VRAM` | gpu/src/um.rs | off | discrete cards only |
+| `VICTORY_UMA` | gpu/src/inplace.rs | auto; `0` exported outright by the launcher with the patched RADV, `2` as a default with the shim alone | the page pool path; unchanged, but no longer what the launcher prefers |
+| `VICTORY_INDIRECT_BATCH` | gpu/src/draw.rs | 2 (was 1) | `2`: dispatches do not end a batch of clamped indirect arguments; `1`: they do; `0`: no batches |
+| `VICTORY_TEXTURE_ALLOCATION_INFO` | gpu/src/pool.rs | on (`0`: off) | the host's allocation info asked once per texture description and kept (at most 8,192) |
+| `VICTORY_TEXTURE_FIRST_FIT` | gpu/src/pool.rs | off (`1`: on) | a pool block with no room for a length is not walked again for a longer one |
+| `VICTORY_TEXTURE_REUSE` | gpu/src/resource.rs | off (`1`: on) | a host copy let go idle is kept one more turn of the sweep |
+| `VICTORY_MEMCMP_SSE2` | gpu/src/memcmp.rs | on under Wine, off on Windows (`0`, `1`) | a 16-byte SSE2 `memcmp` of the runtime's own in place of the C runtime's |
+| `VICTORY_CCD` | gpu/src/cores.rs | `near` (was off) | threads sorted by last-level cache on a processor with two of one size: `near`, `far` (or `1`), `off` |
+| `VICTORY_LEGACY_MUL_PLAIN` | shader/src/emit/mod.rs | on (`0`: off) | legacy multiplies written as plain multiplies, without the zero-factor test: 0 × infinity is NaN. In the shader cache key |
+| `VICTORY_ALLOC` | gpu/src/alloc.rs | `system` | `mimalloc`: the runtime's blocks from mimalloc instead of the process heap; read once at the first allocation |
+| `VICTORY_RETIRE_KEEP` | gpu/src/host.rs | off (`1`: on) | retire batches keep their memory; measured as nothing |
+| `VICTORY_DSTORAGE_CACHE_MB` | hle/src/modules/dstorage.rs | unset (off) | MB of DirectStorage's decoded results kept, in two generations; `1536` is the value that was run |
+| `VICTORY_STORE_BESIDE` | gpu/src/titlewrite.rs | on (was off; `0`: off) | faulting stores into guarded pages emulated beside the guards |
+| `VICTORY_REFRESH_COALESCE` | gpu/src/host.rs | on (was off; `0`: off) | card copies' changed ranges coalesced before they go up |
+| `VICTORY_LATE_WAIT` | gpu/src/host.rs | 3 with the relay | `default` or empty now mean unset; they were read as stage 0 |
+| `VICTORY_FRAME_GEN_FENCE_RECHECK` | gpu/src/framegen/direct.rs | on (`0`: off) | direct frame generation's fence waits check the fence after every wake |
+| `VICTORY_PLACED_PAD_IGNORE` | gpu/src/descriptor.rs | on (`0`: off) | placed views leave out the words their kind does not use: one shape per view (the leak fix) |
+| `VICTORY_OWNERLESS_VIEWS` | gpu/src/descriptor.rs | 1048576 (`0`: keep all) | cap on table entries of views no resource releases |
+| `VICTORY_PLANE_NOW` | gpu/src/host.rs | on (`0`: off) | a depth plane behind its twin gets its pass before the next draw or dispatch |
+| `VICTORY_LIST_ALIAS_EXACT` | gpu/src/draw.rs | on (`0`: off) | aliased-texture views of new tables are checked again |
+| `VICTORY_FLIP_REQUEUE` | gpu/src/descriptor/host.rs | on (`0`: off) | a slot whose view cannot be made at its flip is made due again |
+| `VICTORY_SPANS_PACKED` | gpu/src/descriptor/host.rs | on (`0`: off) | small packed textures make each other stale only where they overlap |
+| `VICTORY_LAYOUT_64KB` | gpu/src/resource.rs, hle/src/modules/xg.rs | on (`0`: off) | D3D12 64 KiB layouts 2 and 3 get the console's SW_64KB_D and SW_64KB_S |
+| `VICTORY_CPU_VIEWS_HELD` | gpu/src/host.rs | on (`0`: off) | render-target and depth views hold their slot until recorded (upstream #2844) |
+| `VICTORY_RELEASE_HEAP_MEMORY` | gpu/src/descriptor.rs | on (`0`: off) | a view heap let go of takes its by-address views with it (upstream #2234) |
+| `VICTORY_LAND_ATOMIC`, `VICTORY_MERGE_AVX2` | gpu/src/land.rs, gpu/src/shadow.rs | on (`0`: off) | pool threads take a batch's numbers from one counter; an AVX2 pass over equal blocks in merges |
+| `VICTORY_SAMPLERS_MADE` | gpu/src/pipeline/library.rs | off (`1`: on) | static-sampler pipelines kept out of the pipeline library |
+| `VICTORY_GPU_BACK_MAX_KB` | gpu/src/shadow.rs | unset (off) | shader writes to ranges over N KiB left uncopied back (an experiment) |
+| `VICTORY_CODE_TABLE_AFTER` | shader/src/emit/lower.rs | off (`1`: on) | a program's code table may start past its instructions (upstream #2143) |
+| `VICTORY_SUBMIT_CORE` | gpu/src/cores.rs | off (`<n>`, `auto`) | the submitting thread on a core of its own; measured as nothing |
+| `VICTORY_CARD_MAPPED_CACHE`, `VICTORY_HEAP_SWEEP_INCREMENTAL`, `VICTORY_BURY_ASYNC`, `VICTORY_SWEEP_ASYNC` | gpu/src/host.rs, draw.rs, host/card_steps.rs | off (`1`: on) | four speed switches measured as nothing or worse |
+| `VICTORY_EARLY_DEPTH` | shader/src/emit/lower.rs | unset (every eligible program, as before) | new values: `named` (only the pixel programs named in `VICTORY_EARLY_DEPTH_FOR`: container hashes or their beginnings, comma-separated) and `rule` (those and the ones that write views); `0`: none. In the shader cache key |
+| `VICTORY_PLACED_HASH` | gpu/src/resource.rs | off (`1`: on) | placed textures found in a hash map kept beside the ordered one |
+| `VICTORY_XASYNC_CANCEL` | hle/src/modules/xasync.rs | unset | `provider`: `XAsyncCancel` only asks the provider, which completes the call |
+| `VICTORY_FRAME_TIMES_FILE` | gpu/src/host/frame_times.rs | unset | a CSV file every present's time is written to |
+
+Launcher-only variables (read by `tools/linux/play.sh`, never by the
+runtime): `VICTORY_XMEM=0` (do not use the patched RADV),
+`VICTORY_RADV_ICD`, `VICTORY_BUILD_PROFILE`, `VICTORY_BUILD_BOX`,
+`VICTORY_BUILD_CMD`, `VICTORY_NO_REBUILD`, `VICTORY_SKIP_INTRO`,
+`VICTORY_CONSOLE`, `VICTORY_GAME`, `VICTORY_EXE`, `VICTORY_MEM_CAP_GB`.
+
 ## Inventory
 
 Sorted by area (crate/module of the read site), then by name. "was" in
@@ -255,6 +317,8 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/copystat | `VICTORY_COPY_MODE` | gpu/src/copystat.rs:179 | guarded |  |  |  | b | copies plain or skipped, for timing | only read under feature=diagnostics (host.rs:9040, shadow.rs:2110) |
 | gpu/copystat | `VICTORY_MEMORY_MAP` | gpu/src/copystat.rs:532 | on (diagnostics builds) |  |  | mentioned: findings.md | b | walk address space for memory-map log line | copystat diagnostics only |
 | gpu/cores | `VICTORY_FAST_CORES` | gpu/src/cores.rs:48 | 2 |  |  |  | a | pin frame-critical threads to fast cores (0/1/2) | 96f2f32e; on hybrid CPUs |
+| gpu/cores | `VICTORY_SUBMIT_CORE` | gpu/src/cores.rs | off | | | | a | `<n|auto>`: the submitting thread (`victory-submit`) on one logical processor, the runtime's kept threads off its physical core (`SetThreadAffinityMask`) | A/B live; another tree measured -10 ms a frame, not measured here |
+| gpu/cores | `VICTORY_CCD` | gpu/src/cores.rs:367 | near | | | | a | `near`: the many list-translating threads on the last-level caches without processor 0, the submitting thread and the helpers on the cache with it, beside the title; `far` (or `1`): every placed thread away from it. Only with two or more caches of one size. Under Wine by `SetThreadAffinityMask` (CPU set selection is a stub there), on Windows by CPU sets | from libsmqg-hle 31e5615; A/B live (`near` there without a value); not with `VICTORY_SUBMIT_CORE`; A/B here: near -1.5 ms median / -1.2 mean, n=12 (2026-11-28), default since |
 | gpu/descriptor | `VICTORY_DYNAMIC_SLOTS` | gpu/src/descriptor/host.rs:1566 | DYNAMIC<<2 (4x 2^18) |  |  |  | a | max dynamic table slots in host view heap | tuning; smaller ran out (play-1125-0127) |
 | gpu/descriptor | `VICTORY_HEAP_SYNC` | gpu/src/descriptor.rs:170 | on |  |  |  | a | sync title descriptor heaps into host heaps | =0 disables core sync (would break rendering); arguably debug kill-switch |
 | gpu/descriptor | `VICTORY_HEAP_SYNC_ASIDE` | gpu/src/descriptor.rs:185 | on |  |  |  | c | heap sync on its own thread beside preparing | =0 old in-front path measured 13 ms/frame of submit thread (play-1125-0203, doc descriptor.rs:178; 53c5256b). Removal: fn + in-front branch, moderate (~20-40 lines), mostly clean; HEAP_SYNC_EARLY depends on aside thread |
@@ -280,6 +344,8 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/descriptor | `VICTORY_VIEW_BYTES` | gpu/src/descriptor/host.rs:1326 | on |  |  |  | a | off-element buffer views get own byte copy | 240ea7a2; =0 leaves them null; rollback |
 | gpu/descriptor | `VICTORY_VIEW_COPY` | gpu/src/descriptor/host.rs:3646 | on |  |  |  | c | make views in CPU heap then copy in | =0 old in-place path measured 3x slower (149 vs 51 ns) and gave torn descriptors/device losses (02f36e44). Removal ~3 lines (descriptor/host.rs:3646-3648) + fallback branch of callers, clean |
 | gpu/descriptor | `VICTORY_VIEW_EXTENT` | gpu/src/descriptor/host.rs:3817 | on |  |  |  | a | refresh buffer view in the copy its slot shows | rollback switch |
+| gpu/descriptor | `VICTORY_PLACED_PAD_IGNORE` | gpu/src/descriptor.rs (`placed_pad_ignore`) | on |  |  |  | a | placed views leave out the filler of the resource description and the view words their kind does not use (one shape per view, not one per garbage) | leak fix from trustno1 4eead67/144aca0 via ryuki d1dee3c67; `=0` restores |
+| gpu/descriptor | `VICTORY_OWNERLESS_VIEWS` | gpu/src/descriptor.rs (`ownerless_cap`) | 1048576 |  |  |  | a | cap on table entries of CBV/placed views no resource releases, oldest freed first | leak fix from trustno1 89fd936 via ryuki d1dee3c67; `=0` keeps all |
 | gpu/descriptor | `VICTORY_VIEW_INLINE` | gpu/src/descriptor.rs:1140 | on |  |  |  | a | CBV and placed views named whole in records | rollback switch |
 | gpu/draw | `VICTORY_BAKE_EXACT` | gpu/src/draw.rs:198 | on |  |  |  | a | bake draws take textures exactly as title memory holds them | =0 old path gave specks on faces (run n01); rollback switch for a fix |
 | gpu/draw | `VICTORY_BAKE_SOURCES` | gpu/src/draw.rs:2542 | on |  |  | performance.md correctness table | a | before a decoration bake, every texture slot its constants and decoration records name is uploaded on the bake's own list if not what title memory holds | from foxhound b3d49db; =0 only the pass before the bake, as before (specks on skin possible) |
@@ -291,7 +357,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/draw | `VICTORY_HEAP_RECHECK` | gpu/src/draw.rs:792 | on |  |  |  | a | re-look at index-picked textures after upload | fix for colourless skin/hair (a803c87c); rollback switch |
 | gpu/draw | `VICTORY_HEAP_SPREAD` | was gpu/src/draw.rs:628 | on |  |  |  | c **removed** | spread heap slot rechecks over 16 passes | =0 old path measured ~115 ms spike every 16th frame (run record-1, doc draw.rs:620). Removal: fn + one branch, ~10 lines, clean |
 | gpu/draw | `VICTORY_HEAP_TEXTURES` | gpu/src/draw.rs:2514 | on |  |  |  | a | upload textures shaders pick by index | =0 disables whole pass (debug kill-switch; would break textures) |
-| gpu/draw | `VICTORY_INDIRECT_BATCH` | gpu/src/draw.rs:373 | 1 |  |  | mentioned: replay.md | a | clamp indirect args in batches (2: dispatches don't end batch) | 03759624: 86.1->77.7 ms (1), 84.6->75.3 ms (2); 2 faster but not default (safety unknown); 0 = old slower path |
+| gpu/draw | `VICTORY_INDIRECT_BATCH` | gpu/src/draw.rs:373 | 2 |  |  | mentioned: replay.md | a | clamp indirect args in batches (2: dispatches don't end batch) | 03759624: 86.1->77.7 ms (1), 84.6->75.3 ms (2); 2 default since 2026-11-28 (A/B -2.7 ms n=10; 36.1 vs 39.3 ms, same picture); 1 = dispatches end batches; 0 = old slower path |
 | gpu/draw | `VICTORY_INDIRECT_WINDOW` | gpu/src/draw.rs:341 | off |  |  |  | d | clamp runs of single indirect records in windows | superseded by VICTORY_INDIRECT_BATCH (03759624, on by default): batch path runs first and clears window (draw.rs:4300-4307); window only reached with BATCH=0 or failed batch open; doc draw.rs:325 says it still clamped 5,068/frame one at a time. Removal ... |
 | gpu/draw | `VICTORY_LIST_SLOTS` | gpu/src/draw.rs:4726 | none |  |  |  | b | list slots of draws by pixel shader hash | diagnostic listing |
 | gpu/draw | `VICTORY_MESH_TEST` | gpu/src/draw.rs:533 | off |  |  |  | b | experiment: skip mesh draws or rasterise one pixel | hang-diagnosis experiment |
@@ -326,6 +392,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/host | `VICTORY_BURY_LAG` | gpu/src/host.rs:518 | 64 (16 with limited host RAM) |  |  |  | a | submissions kept before dropping what waited on them | tuning number |
 | gpu/host | `VICTORY_CARD_AWAKE` | gpu/src/host/awake.rs:66 | off |  |  | mentioned: replay.md | a | keep GPU clocks up with a busy compute loop | opt-in experiment (5f86fa30); turns mode for in-run A/B; no result recorded in docs |
 | gpu/host | `VICTORY_CARD_REHASH_RUNS` | gpu/src/host.rs:2297 | off |  |  |  | a | rehash touched pieces in runs, not per range | opt-in; restored by 8c930756 after accidental removal; no measurement found |
+| gpu/host | `VICTORY_REFRESH_COALESCE` | gpu/src/host.rs | on (`0`: off) | | | | a | card copies' changed ranges coalesced before they go up: `VICTORY_CARD_SEND_JOIN` (4096 if unset) and `VICTORY_CARD_REHASH_RUNS` together | A/B live; another tree measured -5 ms a frame; about -1 ms here, on since v2.0 |
 | gpu/host | `VICTORY_CARD_SPANS` | gpu/src/host/spans.rs:69 | off |  |  |  | b | GPU timestamps around each submission | diagnostics (module doc) |
 | gpu/host | `VICTORY_CARD_STEPS` | gpu/src/host/card_steps.rs:79 | 0 (launcher 2) |  | 2 | on, launcher (rank 8) | a | do reads under flights on the card, not CPU; `3` also has the card read copies at their place out of memory in place (doc rank 25, not measured) | doc rank 8: 70-73 -> 65-68 ms |
 | gpu/host | `VICTORY_ASK_BESIDE` | gpu/src/host.rs (ask_beside) | on |  |  | Neptune VI v1.0.2 default on | a | the submission's write-watch asking done on the victory-beside thread while card steps/flights/sweep run; redone in place after a landing or a wait for flights | Neptune claims -0.8 ms/frame (9950X3D); not measured here |
@@ -570,7 +637,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/timeline | `VICTORY_TIMELINE_FRAMES` | gpu/src/timeline/record.rs:474 | 3 |  |  |  | b | timeline frames | diagnostic |
 | gpu/titlewrite | `VICTORY_COPY_BESIDE` | gpu/src/titlewrite.rs:70 | off |  |  |  | a | hook title memcpy/memmove/memset to write beside guards | opt-in (f19e55b8); A/B-able via VICTORY_AB; no measurement in docs |
 | gpu/titlewrite | `VICTORY_SAME_RECORDS` | gpu/src/titlewrite.rs:185 | on |  |  |  | a | skip descriptor copies that change nothing | kill-switch (toggled!) |
-| gpu/titlewrite | `VICTORY_STORE_BESIDE` | gpu/src/titlewrite.rs:78 | off |  |  |  | a | emulate faulting stores beside guards | opt-in (f19e55b8); no measurement in docs |
+| gpu/titlewrite | `VICTORY_STORE_BESIDE` | gpu/src/titlewrite.rs | on (`0`: off) |  |  |  | a | emulate faulting stores beside guards | on since v2.0: in-process A/B -5.4 ms a frame (diagnostics build, 13 neighbour differences, every one negative) |
 | gpu/titlewrite | `VICTORY_WRITE_SITES` | gpu/src/titlewrite.rs:273 | none |  |  |  | a | file of write sites: recorded by gpu, patched at load by loader | opt-in code patching (victory-loader write_sites.rs:288 applies) |
 | gpu/upload | `VICTORY_UPLOAD_LOW` | gpu/src/upload.rs:42 | on |  |  | mentioned: ray-tracing.md | a | list upload memory below 2^40 arenas | ray-tracing.md:102; revert switch |
 | gpu/upscale | `VICTORY_PRESENT_STRAIGHT` | gpu/src/upscale.rs:648 | off |  |  |  | a | straight alpha for overlay planes instead of premultiplied | compositing choice, used framegen.rs:1018, upscale.rs:682 |
@@ -599,6 +666,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | hle/host | `VICTORY_HOST_LOCK_CHILD` | hle/src/host.rs:174 | unset |  |  |  | b | marks loader-lock test child process | test-only |
 | hle/image_watch | `VICTORY_IMAGE_WATCH` | hle/src/image_watch.rs:51 | off |  |  |  | b | watches listed words of the title image for changes | debug watch |
 | hle/modules | `VICTORY_AUTO_ENGAGE` | hle/src/modules/gameinput.rs:314 | off (launcher: on via skip_intro) | yes | 1 (intro skipped) | mentioned: settings.md | a | presses past the title's press-A screen automatically | settings skip_intro; launcher defaults it on |
+| hle/modules | `VICTORY_BENCH_STILL` | hle/src/modules/gameinput.rs:606 | off |  |  |  | b | =1 nudges the right stick right then left (50 ms each) every 5 s, merged under real input, so the title's cinematic idle camera never starts and the view stays where the save loads; `VICTORY_BENCH_STILL_AMP` sets the deflection (default 0.3) | benchmarks: without it the idle camera cycles angles (~60 s loop) and draws/frame swing 5k-13k |
 | hle/modules | `VICTORY_DISPLAY` | hle/src/modules/lifecycle.rs:371 | 0 (settings default 1) | yes |  | mentioned: settings.md | a | which monitor the window goes to | settings display, live |
 | hle/modules | `VICTORY_DSTORAGE_HALF` | hle/src/modules/dstorage.rs:1305 | off |  |  |  | c | =1 auto-submits DirectStorage queue at half capacity | =1 restores documented data-corrupting path (requests run on unfilled page lists; commit 68e10e57, doc dstorage.rs:1292-1302). Cut: half_submits fn + if-block (dstorage.rs:1292-1306, 1345-1348) ~20 lines, clean |
 | hle/modules | `VICTORY_DSTORAGE_IO` | hle/src/modules/dstorage.rs:301 | handles |  |  |  | a | DirectStorage file read strategy: one/handles/overlapped/direct | 'one' measured 185 vs 990 MB/s (fbc18308) so that value is dead-ish; overlapped/direct unmeasured alternatives |
@@ -692,6 +760,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | shader/emit | `VICTORY_FIRST_HALF` | shader/src/emit/lower.rs:1792 | on |  |  |  | a | retry translation dropping unread first-half interpolants | revert switch; only in second translation pass |
 | shader/emit | `VICTORY_GROUP_SYNC` | shader/src/emit/mod.rs:204 | 2 (every barrier waits) |  |  |  | a | which group barriers wait: 2 all, 1 uniform only, 0 none | 1 is NVIDIA hang workaround; 0 is a one-run diagnostic giving wrong results; in shader cache key |
 | shader/emit | `VICTORY_HELPER_OWN` | shader/src/emit/mod.rs:181 | on |  |  |  | a | helper lanes own handling in translation | cache-keyed revert switch |
+| shader/structure | `VICTORY_LIVE_QUADS` | shader/src/structure.rs:470 | on |  |  |  | a | killed pixel lanes go on with their live quad (s_wqm) until the export | cache-keyed revert switch; =0: killed lanes leave at the kill, as before 950a2c0c9 (glass NaN/rainbow noise back) |
 | shader/emit | `VICTORY_MESH_OUTPUT_STRICT` | shader/src/emit/lower.rs:4889 | off |  |  |  | b | refuse mesh shaders over 32 KiB outputs | experiment, comment: refuse if one hangs |
 | shader/emit | `VICTORY_NAN_GUARD` | shader/src/emit/lower.rs:1405 | on |  |  |  | a | NaN guard in translated shaders | ported Neptune/Scarlett fix; tests red off |
 | shader/emit | `VICTORY_NAN_GUARD_MAX` | shader/src/emit/lower.rs:1422 | 64 |  |  |  | a | what the NaN guard makes an infinity (0: dropped like a NaN; 65504: as first ported) | 65504 lit giant bloom/lens flares round neon and lamps at night; in shader cache key |

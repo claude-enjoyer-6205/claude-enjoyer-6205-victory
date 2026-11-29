@@ -207,7 +207,7 @@ that change has not been checked.
 
 ## Measured in this release
 
-Runs made while v1.0 was put together, by the fixed-scene method unless the
+(v1.0; the runs for v2.0 are in the next section but one.) Runs made while v1.0 was put together, by the fixed-scene method unless the
 row says otherwise. The base (everything at its default) ran at about 46 to
 50 ms a frame in these sessions.
 
@@ -221,6 +221,40 @@ row says otherwise. The base (everything at its default) ran at about 46 to
 | Ports from Project Neptune VI v1.0.2 that are on: a submission's copies spread over the helper threads from 256 KiB, short safe copies 32 bytes at a time, a read-only buffer slot keeps its old view until the new one is made. | `VICTORY_SEND_WIDE_KB` (256), `VICTORY_COPY_WIDE`, `VICTORY_KEEP_BUFFER_VIEWS` | Within run noise of the base. | on |
 | Ports from the same release that stay off: a partly merged page not read again until written, the waiting thread taking nested refresh jobs, a bounded wait for dynamic descriptor slots. | `VICTORY_MERGE_ONCE=1`, `VICTORY_WIDE_HELP=1`, `VICTORY_DYNAMIC_WAIT_MS=<ms>` | Within run noise of the base. | off |
 | The console's ray-tracing structure builder with every ray a miss ([ray-tracing.md](ray-tracing.md)). | `VICTORY_BVH_BUILDER=1 VICTORY_RT_MISS=1` against neither | No measurable difference at the test scene; the night sky is only right with it. | on (`ray_tracing = on`, `VICTORY_RT_MISS` on unless `0`) |
+
+## Measured for v2.0
+
+Runs made between v1.0 and v2.0 on an AMD Strix Halo APU (GE-Proton,
+vkd3d-proton, RADV) at the fixed scene, with the night sky on and frame
+generation off. Over the whole set the scene went from about 43 ms a frame
+(23 frames a second) to about 34 ms (29). Two kinds of evidence: **pairs**
+are release runs by the fixed-scene method; **in-process A/B** is a
+diagnostics build that turns one switch on and off every few seconds in
+one run (`VICTORY_AB`) and gives the median and mean difference over n
+neighbouring phases. The second sees smaller differences than two runs
+can, but in the diagnostics build.
+
+| What | Switch | Result | Default |
+|---|---|---|---|
+| Driver-mapped unified memory: title graphics memory in the card driver's own pages, with a patched RADV ([unified-memory.md](unified-memory.md)). From lobomfz/VIctory-xmem. | `VICTORY_UNIFIED=1 VICTORY_UMA=0` and the patched driver, against the shim path (`VICTORY_UMA=2`) | Two pairs: 39.5 / 39.0 against 44.3 / 43.1 ms (−4.5 ms, −10 %). Earlier two pairs: 40.9 / 40.6 against 46.0 / 49.7 ms. | on in the launcher when the driver is built |
+| Dispatches do not end a batch of clamped indirect arguments. | `VICTORY_INDIRECT_BATCH=2` against `1` | In-process A/B −2.7 ms (n=10); a pair with unified memory 36.1 against 39.3 ms, the picture the same. | 2 |
+| The host's allocation info kept per texture description. From lobomfz/VIctory-xmem. | `VICTORY_TEXTURE_ALLOCATION_INFO` | In-process A/B −2.0 ms median, −1.9 mean (n=15). | on |
+| A 16-byte SSE2 `memcmp` in place of the C runtime's, which under Wine compares eight bytes at a step. From dfmbrollins's Linux fork. | `VICTORY_MEMCMP_SSE2` | In-process A/B under Wine −2.4 ms median, −1.3 mean (n=16). | on under Wine |
+| List-translating threads on the last-level cache the title is not on (the processor has two of one size). From LibsMQG's fork. | `VICTORY_CCD=near` | In-process A/B −1.5 ms median, −1.2 mean (n=12). | near |
+| Legacy multiplies written as plain multiplies. From nyoothing/VIctory. | `VICTORY_LEGACY_MUL_PLAIN` | Two pairs: 35.0 / 34.7 against 33.8 / 33.5 ms (−1.2 ms both), the picture the same in both. | on |
+| Faulting stores into guarded pages emulated beside the guards. | `VICTORY_STORE_BESIDE` | In-process A/B −5.4 ms (median of 13 neighbour differences, every one negative). Another fork measured −3.2 ms over two pairs on a discrete card. | on |
+| Card copies' changed ranges coalesced before they go up. | `VICTORY_REFRESH_COALESCE` | About −1 ms. | on |
+| mimalloc in place of the process heap (one lock for every thread under Wine; a profile had the list translators waiting on it under `realloc`). | `VICTORY_ALLOC=mimalloc` | About −1 ms; ahead in 8 of 8. | off (opt-in) |
+| DirectStorage's decoded results kept. From kroeeee's fork. | `VICTORY_DSTORAGE_CACHE_MB=1536` | No change standing at the scene; turning the camera not measured. | off (opt-in) |
+| The picture fixes from Op-lite/victory-scarlett ([visual-fixes.md](visual-fixes.md)). | `VICTORY_PLANE_NOW`, `VICTORY_LIST_ALIAS_EXACT`, `VICTORY_FLIP_REQUEUE`, `VICTORY_SPANS_PACKED`, `VICTORY_LAYOUT_64KB` | No cost measured (in-process A/B, n=12 to 17). | on |
+| The submitting thread on a core of its own. | `VICTORY_SUBMIT_CORE=auto` | Nothing. | off |
+| A page cache for the card steps; an incremental heap sweep; retired objects dropped on a thread of their own; the late-present sweep behind flights. | `VICTORY_CARD_MAPPED_CACHE`, `VICTORY_HEAP_SWEEP_INCREMENTAL`, `VICTORY_BURY_ASYNC`, `VICTORY_SWEEP_ASYNC` | In-process A/B over 74 phases: +0.1, 0.0, −0.2, −0.6 ms (the last with a worse 90th percentile). | off |
+| Retire batches keep their memory. | `VICTORY_RETIRE_KEEP=1` | About 0. | off |
+| A fat-LTO build (`--profile release-lto`). | build profile | Not measured here (another fork: 43.4 against about 45 ms on an NVIDIA card). | opt-in |
+
+What limits it now: at this scene the test machine's package stands at its
+65 W power limit and the card does not reach its top clock, so what is
+left to win on the processor's side is small.
 
 ## Work taken off the submitting thread (measured in this release)
 

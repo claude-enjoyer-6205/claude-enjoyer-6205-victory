@@ -87,6 +87,42 @@ If your work is here and not named, or named wrongly, please open an issue.
   **TinkerBell-90**, **Giovanni**:
   fixes carried in by the merged rounds.
 
+## Ported for v2.0
+
+- **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)**:
+  driver-mapped unified memory, which is the largest gain of v2.0: the
+  module `um.rs` and its hooks, and the RADV patch in
+  `tools/linux/patches/mesa-unified.patch` (its origin and licence are in
+  the note at its top). Also the host's allocation info kept per texture
+  description, and the texture pool switches that stay off.
+- **dfmbrollins** (a Linux fork): the SSE2 `memcmp` used under Wine (there
+  after DoubleGhosty), and the fat-LTO build profile.
+- **LibsMQG** (the libsmqg-hle fork): threads sorted by last-level cache
+  (`VICTORY_CCD`), itself from a patch motioncsgo posted to
+  avatarmanz/VIctory-7900XTX.
+- **[nyoothing/VIctory](https://github.com/nyoothing/VIctory)**: legacy
+  multiplies written plain (`VICTORY_LEGACY_MUL_PLAIN`).
+- **[Op-lite/victory-scarlett](https://github.com/Op-lite/victory-scarlett)**:
+  the picture fixes of v2.0 (the depth plane's pass before the next draw,
+  aliased-texture views checked again, slots made due again, small packed
+  textures, the 64 KiB layouts, static-sampler pipelines kept out of the
+  library).
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**,
+  by way of Op-lite and ryuki: the placed-view shapes leak fix.
+- **kroeeee**: DirectStorage's decoded results kept, the address hasher
+  on more hashed sets, and placed textures found by hash (off).
+- **vibr** (the fork mirrored under that name): XMem physical page numbers
+  kept within the title's 21 bits, the larger unspill table (there from
+  Vice-Tay), the XAsync cancel lifetime fixes, and early depth by name
+  (`VICTORY_EARLY_DEPTH=named|rule`).
+- **[zocram4cc/victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf)**:
+  `VICTORY_LATE_WAIT=default` as the default, and the measurement stores
+  beside guards were turned on after.
+- **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**:
+  the texture stand-in's alpha (foliage), the lock-free landing index, the
+  AVX2 merge, and the ports of upstream issues #2234 and #2844; its speed
+  switches were measured as nothing here and stay off.
+
 ## Read and compared against
 
 No code of these is in this release, or none that could be traced to them;
@@ -96,7 +132,6 @@ they were read to learn how the same title behaves elsewhere.
   (GPL-2.0-only): another layer for the same title. Its notes settled the
   meaning of `Wait32BitValueX`'s mask, written anew here.
 - **[ToLIManl/VIctory-Hydra](https://github.com/ToLIManl/VIctory-Hydra)**.
-- **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)**.
 - The public victory-proton launcher (LGPL): the wineserver patch described
   in [docs/linux-proton.md](docs/linux-proton.md). It is not included.
 

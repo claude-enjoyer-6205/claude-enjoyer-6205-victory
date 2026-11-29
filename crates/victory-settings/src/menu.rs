@@ -22,9 +22,9 @@ pub enum Key {
     Left,
     /// One step up.
     Right,
-    /// The next value.
+    /// The next value; on the list of sections, opens the picked one.
     Accept,
-    /// Closes the menu.
+    /// Back to the list of sections; from that list, closes the menu.
     Back,
     /// The picked setting's default.
     Reset,
@@ -32,6 +32,32 @@ pub enum Key {
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 static PICKED: AtomicUsize = AtomicUsize::new(0);
+/// The section open ([`sections`]); [`NO_SECTION`] on the list of them.
+static SECTION: AtomicUsize = AtomicUsize::new(NO_SECTION);
+const NO_SECTION: usize = usize::MAX;
+/// The section picked on the list of them.
+static TOP: AtomicUsize = AtomicUsize::new(0);
+
+/// The menu's sections, in the order the settings come: each a name and the
+/// range of [`SETTINGS`] it holds (the settings of a section stand
+/// together). The menu shows these first; one is opened to see its
+/// settings.
+fn sections() -> Vec<(&'static str, std::ops::Range<usize>)> {
+    let mut out: Vec<(&'static str, std::ops::Range<usize>)> = Vec::new();
+    for (i, s) in SETTINGS.iter().enumerate() {
+        match out.last_mut() {
+            Some((name, range)) if *name == s.section => range.end = i + 1,
+            _ => out.push((s.section, i..i + 1)),
+        }
+    }
+    out
+}
+
+/// The section of setting `i`.
+#[cfg(test)]
+fn section_of(i: usize) -> usize {
+    sections().iter().position(|(_, r)| r.contains(&i)).unwrap_or(0)
+}
 static REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// Whether the menu is shown, and the title gets no input.
@@ -66,51 +92,106 @@ fn status() -> String {
     STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// What a key leads to: whether the menu is open after it, the setting
-/// picked, and a value to set.
+/// Where the menu stands: the section open (`None`: the list of
+/// sections), the section picked on that list, and the setting picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    section: Option<usize>,
+    top: usize,
+    picked: usize,
+}
+
+/// What a key leads to: whether the menu is open after it, where it stands,
+/// and a value to set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Outcome {
     open: bool,
-    picked: usize,
+    at: Place,
     change: Option<String>,
 }
 
-/// `key` with the menu `open` or not, setting `picked` and every setting
-/// as `shown` ([`crate::snapshot`]). `None`: the key is not the menu's.
-fn act(key: Key, open: bool, picked: usize, shown: &[(String, bool, bool)]) -> Option<Outcome> {
+/// `key` with the menu `open` or not, standing `at`, and every setting as
+/// `shown` ([`crate::snapshot`]). `None`: the key is not the menu's.
+///
+/// On the list of sections, up and down pick a section, accept or right
+/// open it and back closes the menu. In a section, up and down go round its
+/// settings, left and right step the picked one, reset gives it its default,
+/// and back returns to the list. The toggle opens the menu where it was
+/// left, or closes it.
+fn act(key: Key, open: bool, at: Place, shown: &[(String, bool, bool)]) -> Option<Outcome> {
     if shown.is_empty() || (!open && key != Key::Toggle) {
         return None;
     }
-    let n = shown.len();
-    let picked = picked.min(n - 1);
+    let sections = sections();
+    let count = sections.len();
+    let picked = at.picked.min(shown.len() - 1);
+    let mut out = Outcome { open: true, at: Place { section: at.section.map(|n| n.min(count - 1)), top: at.top.min(count - 1), picked }, change: None };
+    if key == Key::Toggle {
+        out.open = !open;
+        return Some(out);
+    }
+    let Some(section) = out.at.section else {
+        let top = out.at.top;
+        match key {
+            Key::Back => out.open = false,
+            Key::Up => out.at.top = (top + count - 1) % count,
+            Key::Down => out.at.top = (top + 1) % count,
+            Key::Right | Key::Accept => {
+                out.at.section = Some(top);
+                let range = &sections[top].1;
+                if !range.contains(&picked) {
+                    out.at.picked = range.start;
+                }
+            }
+            _ => {}
+        }
+        return Some(out);
+    };
+    let range = sections[section].1.clone();
+    let picked = if range.contains(&picked) { picked } else { range.start };
+    out.at.picked = picked;
+    let (len, from) = (range.len(), picked - range.start);
     let (value, locked, _) = &shown[picked];
     let s = &SETTINGS[picked];
     let stepped = |up: bool| (!locked).then(|| s.step(value, up));
-    let mut out = Outcome { open: true, picked, change: None };
     match key {
-        Key::Toggle => out.open = !open,
-        Key::Back => out.open = false,
-        Key::Up => out.picked = (picked + n - 1) % n,
-        Key::Down => out.picked = (picked + 1) % n,
+        Key::Back => {
+            out.at.section = None;
+            out.at.top = section;
+        }
+        Key::Up => out.at.picked = range.start + (from + len - 1) % len,
+        Key::Down => out.at.picked = range.start + (from + 1) % len,
         Key::Left => out.change = stepped(false),
         Key::Right | Key::Accept => out.change = stepped(true),
         Key::Reset => out.change = (!locked).then(|| s.default.to_owned()),
+        Key::Toggle => {}
     }
     Some(out)
 }
 
+/// Where the menu stands now.
+fn place() -> Place {
+    let section = SECTION.load(Ordering::Acquire);
+    Place {
+        section: (section != NO_SECTION).then_some(section),
+        top: TOP.load(Ordering::Acquire),
+        picked: PICKED.load(Ordering::Acquire),
+    }
+}
+
 /// Takes a key. Whether it was the menu's (the title must not see it).
 pub fn key(key: Key) -> bool {
-    let picked = PICKED.load(Ordering::Acquire);
-    let Some(out) = act(key, is_open(), picked, &crate::snapshot()) else {
+    let Some(out) = act(key, is_open(), place(), &crate::snapshot()) else {
         return false;
     };
-    PICKED.store(out.picked, Ordering::Release);
+    PICKED.store(out.at.picked, Ordering::Release);
+    SECTION.store(out.at.section.unwrap_or(NO_SECTION), Ordering::Release);
+    TOP.store(out.at.top, Ordering::Release);
     if OPEN.swap(out.open, Ordering::AcqRel) != out.open {
         tracing::info!("settings menu {}", if out.open { "opened" } else { "closed" });
     }
     if let Some(value) = out.change {
-        let _ = crate::change(out.picked, &value);
+        let _ = crate::change(out.at.picked, &value);
     }
     touch();
     true
@@ -124,7 +205,13 @@ pub fn caption() -> Option<String> {
         return None;
     }
     let shown = crate::snapshot();
-    let picked = PICKED.load(Ordering::Acquire).min(shown.len().checked_sub(1)?);
+    let at = place();
+    if at.section.is_none() {
+        let sections = sections();
+        let (name, _) = sections.get(at.top.min(sections.len().checked_sub(1)?))?;
+        return Some(format!("SETTINGS > {name} (Enter to open)"));
+    }
+    let picked = at.picked.min(shown.len().checked_sub(1)?);
     let (value, locked, pending) = &shown[picked];
     let note = if *locked {
         " (set in the environment)"
@@ -229,24 +316,40 @@ fn window(len: usize, picked_at: usize) -> (usize, bool) {
     (first, len > first + LIST_ROWS)
 }
 
-/// The menu's lines with every setting as `shown` and setting `picked`.
-fn lines(shown: &[(String, bool, bool)], picked: usize) -> Vec<Line> {
-    let mut lines = vec![Line {
-        paper: PAPER,
-        pieces: vec![(1, "SETTINGS".to_owned(), FRAME), (COLUMNS - 22, "saved to settings.cfg".to_owned(), FAINT)],
-    }];
-    let mut section = "";
+/// The menu's lines with every setting as `shown`, standing `at`.
+fn lines(shown: &[(String, bool, bool)], at: Place) -> Vec<Line> {
+    let sections = sections();
+    let picked = at.picked.min(shown.len().saturating_sub(1));
+    let title = match at.section {
+        Some(section) => format!("SETTINGS > {}", sections[section].0.to_uppercase()),
+        None => "SETTINGS".to_owned(),
+    };
+    let mut lines = vec![Line { paper: PAPER, pieces: vec![(1, title, FRAME), (COLUMNS - 22, "saved to settings.cfg".to_owned(), FAINT)] }];
     let mut list = Vec::new();
-    let mut picked_at = 0;
-    for (i, (s, value)) in SETTINGS.iter().zip(shown).enumerate() {
-        if s.section != section {
-            section = s.section;
-            list.push(Line::of(1, section.to_uppercase(), FRAME));
+    let picked_at;
+    match at.section {
+        None => {
+            for (i, (name, range)) in sections.iter().enumerate() {
+                let mut pieces = vec![(3, (*name).to_owned(), INK)];
+                if i == at.top {
+                    pieces.push((1, ">".to_owned(), VALUE));
+                }
+                let changed = range.clone().filter(|&k| shown.get(k).is_some_and(|v| v.2)).count();
+                pieces.push((VALUE_AT, format!("{} setting{}", range.len(), if range.len() == 1 { "" } else { "s" }), if i == at.top { VALUE } else { FAINT }));
+                if changed > 0 {
+                    pieces.push((NOTE_AT, "* restart".to_owned(), WARN));
+                }
+                list.push(Line { paper: if i == at.top { PICKED_PAPER } else { PAPER }, pieces });
+            }
+            picked_at = at.top;
         }
-        if i == picked {
-            picked_at = list.len();
+        Some(section) => {
+            let range = sections[section].1.clone();
+            for i in range.clone() {
+                list.push(setting_line(&SETTINGS[i], &shown[i], i == picked));
+            }
+            picked_at = picked.saturating_sub(range.start);
         }
-        list.push(setting_line(s, value, i == picked));
     }
     // The part of the list around the picked line, its ends saying so
     // where the list goes on.
@@ -261,27 +364,46 @@ fn lines(shown: &[(String, bool, bool)], picked: usize) -> Vec<Line> {
     list.resize(LIST_ROWS, Line::of(1, "", INK));
     lines.extend(list);
     lines.push(Line::of(1, "", INK));
-    if let (Some(s), Some((_, locked, pending))) = (SETTINGS.get(picked), shown.get(picked)) {
-        let mut help = wrap(s.help, COLUMNS - 2);
-        help.resize(2, String::new());
-        lines.extend(help.into_iter().take(2).map(|text| Line::of(1, text, INK)));
-        lines.push(if *locked {
-            Line::of(1, format!("Held by {} in the environment.", s.env), FAINT)
-        } else if *pending {
-            Line::of(1, "Changed: applies the next time the game starts.", WARN)
-        } else if s.key == crate::PRESET {
-            Line::of(1, "Sets the settings it covers; each applies as marked.", INK)
-        } else if s.live {
-            Line::of(1, "Applies at once.", GOOD)
-        } else {
-            Line::of(1, "Applies the next time the game starts.", FAINT)
-        });
+    match at.section {
+        None => {
+            let (_, range) = &sections[at.top.min(sections.len() - 1)];
+            let names: Vec<&str> = range.clone().map(|i| SETTINGS[i].label).collect();
+            let mut help = wrap(&names.join(", "), COLUMNS - 2);
+            if help.len() > 2 {
+                help.truncate(2);
+                help[1] = format!("{}...", help[1].chars().take(COLUMNS - 6).collect::<String>());
+            }
+            help.resize(2, String::new());
+            lines.extend(help.into_iter().map(|text| Line::of(1, text, INK)));
+            lines.push(Line::of(1, "Enter or Right: open this section.", GOOD));
+        }
+        Some(_) => {
+            if let (Some(s), Some((_, locked, pending))) = (SETTINGS.get(picked), shown.get(picked)) {
+                let mut help = wrap(s.help, COLUMNS - 2);
+                help.resize(2, String::new());
+                lines.extend(help.into_iter().take(2).map(|text| Line::of(1, text, INK)));
+                lines.push(if *locked {
+                    Line::of(1, format!("Held by {} in the environment.", s.env), FAINT)
+                } else if *pending {
+                    Line::of(1, "Changed: applies the next time the game starts.", WARN)
+                } else if s.key == crate::PRESET {
+                    Line::of(1, "Sets the settings it covers; each applies as marked.", INK)
+                } else if s.live {
+                    Line::of(1, "Applies at once.", GOOD)
+                } else {
+                    Line::of(1, "Applies the next time the game starts.", FAINT)
+                });
+            }
+        }
     }
     let mut now = wrap(&status(), COLUMNS - 2);
     now.resize(2, String::new());
     lines.extend(now.into_iter().take(2).map(|text| Line::of(1, text, GOOD)));
-    lines.push(Line::of(1, "Arrows: pick, change   Del: default   Esc or F9: close", FAINT));
-    lines.push(Line::of(1, "Pad: D-pad, A next, X default, B close (hold View+Menu)", FAINT));
+    lines.push(match at.section {
+        None => Line::of(1, "Arrows: pick   Enter/Right: open   Esc or F9: close", FAINT),
+        Some(_) => Line::of(1, "Arrows: pick, change  Del: default  Esc: back  F9: close", FAINT),
+    });
+    lines.push(Line::of(1, "Pad: D-pad, A open/next, X default, B back (View+Menu)", FAINT));
     lines
 }
 
@@ -358,7 +480,7 @@ pub fn picture(width: usize, height: usize) -> Option<Arc<Picture>> {
     let revision = revision();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let shown = crate::snapshot();
-    let lines = lines(&shown, PICKED.load(Ordering::Acquire));
+    let lines = lines(&shown, place());
     let scale = scale_for(lines.len(), width, height)?;
     if let Some((s, picture)) = last.as_ref()
         && *s == scale
@@ -383,35 +505,78 @@ mod tests {
         crate::find(key).unwrap().0
     }
 
+    /// Standing in the section of setting `picked`, on it.
+    fn inside(picked: usize) -> Place {
+        Place { section: Some(section_of(picked)), top: section_of(picked), picked }
+    }
+
+    const TOP: Place = Place { section: None, top: 0, picked: 0 };
+
     #[test]
-    fn only_the_toggle_reaches_a_closed_menu() {
-        let shown = shown();
-        assert_eq!(act(Key::Down, false, 0, &shown), None);
-        assert_eq!(act(Key::Accept, false, 0, &shown), None);
-        assert_eq!(act(Key::Toggle, false, 3, &shown), Some(Outcome { open: true, picked: 3, change: None }));
-        assert!(!act(Key::Toggle, true, 3, &shown).unwrap().open);
-        assert!(!act(Key::Back, true, 3, &shown).unwrap().open);
-        // no settings (not a run): no menu
-        assert_eq!(act(Key::Toggle, false, 0, &[]), None);
+    fn sections_stand_together_and_cover_every_setting() {
+        let sections = sections();
+        let mut names: Vec<&str> = sections.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), sections.len(), "a section's settings are not together");
+        assert_eq!(sections.iter().map(|(_, r)| r.len()).sum::<usize>(), SETTINGS.len());
+        assert!(sections.len() <= LIST_ROWS, "the list of sections fits without scrolling");
     }
 
     #[test]
-    fn up_and_down_go_round_and_left_and_right_change() {
+    fn only_the_toggle_reaches_a_closed_menu() {
+        let shown = shown();
+        assert_eq!(act(Key::Down, false, TOP, &shown), None);
+        assert_eq!(act(Key::Accept, false, TOP, &shown), None);
+        let opened = act(Key::Toggle, false, inside(3), &shown).unwrap();
+        assert!(opened.open);
+        assert_eq!(opened.at, inside(3), "it opens where it was left");
+        assert!(!act(Key::Toggle, true, inside(3), &shown).unwrap().open);
+        assert!(!act(Key::Back, true, TOP, &shown).unwrap().open);
+        // no settings (not a run): no menu
+        assert_eq!(act(Key::Toggle, false, TOP, &[]), None);
+    }
+
+    #[test]
+    fn the_list_of_sections_opens_one_and_back_returns() {
+        let shown = shown();
+        let sections = sections();
+        let last = sections.len() - 1;
+        assert_eq!(act(Key::Up, true, TOP, &shown).unwrap().at.top, last);
+        assert_eq!(act(Key::Down, true, Place { top: last, ..TOP }, &shown).unwrap().at.top, 0);
+        // nothing changes on the list
+        for key in [Key::Left, Key::Reset] {
+            assert_eq!(act(key, true, TOP, &shown).unwrap().change, None);
+        }
+        let lighting = section_of(at("ambient_level"));
+        let opened = act(Key::Accept, true, Place { top: lighting, ..TOP }, &shown).unwrap();
+        assert_eq!(opened.at.section, Some(lighting));
+        assert_eq!(opened.at.picked, sections[lighting].1.start, "a setting of that section is picked");
+        assert_eq!(opened.change, None, "opening changes nothing");
+        let back = act(Key::Back, true, opened.at, &shown).unwrap();
+        assert!(back.open);
+        assert_eq!((back.at.section, back.at.top), (None, lighting));
+    }
+
+    #[test]
+    fn up_and_down_go_round_a_section_and_left_and_right_change() {
         let mut shown = shown();
-        let last = shown.len() - 1;
-        assert_eq!(act(Key::Up, true, 0, &shown).unwrap().picked, last);
-        assert_eq!(act(Key::Down, true, last, &shown).unwrap().picked, 0);
-        assert_eq!(act(Key::Down, true, 0, &shown).unwrap().picked, 1);
+        let sections = sections();
+        let (_, range) = &sections[section_of(at("game_lod_scale"))];
+        let (first, last) = (range.start, range.end - 1);
+        assert_eq!(act(Key::Up, true, inside(first), &shown).unwrap().at.picked, last);
+        assert_eq!(act(Key::Down, true, inside(last), &shown).unwrap().at.picked, first);
+        assert_eq!(act(Key::Down, true, inside(first), &shown).unwrap().at.picked, first + 1);
         let level = at("ambient_level");
-        assert_eq!(act(Key::Right, true, level, &shown).unwrap().change.as_deref(), Some("0.65"));
-        assert_eq!(act(Key::Left, true, level, &shown).unwrap().change.as_deref(), Some("0.55"));
-        assert_eq!(act(Key::Accept, true, at("hud"), &shown).unwrap().change.as_deref(), Some("off"));
+        assert_eq!(act(Key::Right, true, inside(level), &shown).unwrap().change.as_deref(), Some("0.35"));
+        assert_eq!(act(Key::Left, true, inside(level), &shown).unwrap().change.as_deref(), Some("0.25"));
+        assert_eq!(act(Key::Accept, true, inside(at("hud")), &shown).unwrap().change.as_deref(), Some("off"));
         shown[level].0 = "1.50".to_owned();
-        assert_eq!(act(Key::Reset, true, level, &shown).unwrap().change.as_deref(), Some("0.60"));
+        assert_eq!(act(Key::Reset, true, inside(level), &shown).unwrap().change.as_deref(), Some("0.30"));
         // held by the environment: shown, not changed
         shown[level].1 = true;
         for key in [Key::Left, Key::Right, Key::Accept, Key::Reset] {
-            assert_eq!(act(key, true, level, &shown), Some(Outcome { open: true, picked: level, change: None }));
+            assert_eq!(act(key, true, inside(level), &shown), Some(Outcome { open: true, at: inside(level), change: None }));
         }
     }
 
@@ -421,10 +586,9 @@ mod tests {
         let uma = at("unified_memory");
         shown[uma] = ("off".to_owned(), false, true);
         shown[at("hud")] = ("a value far too long to fit in its column".to_owned(), true, false);
-        for picked in 0..shown.len() {
-            let lines = lines(&shown, picked);
-            assert_eq!(lines.len(), 1 + LIST_ROWS + 8, "one size whatever is picked");
-            for line in &lines {
+        let fits = |lines: &[Line]| {
+            assert_eq!(lines.len(), 1 + LIST_ROWS + 8, "one size wherever it stands");
+            for line in lines {
                 for (column, text, _) in &line.pieces {
                     assert!(column + text.len() <= COLUMNS, "{text:?} at {column}");
                     assert!(text.is_ascii());
@@ -432,17 +596,26 @@ mod tests {
             }
             let marked: Vec<&Line> = lines.iter().filter(|l| l.paper == PICKED_PAPER).collect();
             assert_eq!(marked.len(), 1);
-            assert!(marked[0].pieces.iter().any(|(_, text, _)| text == SETTINGS[picked].label));
+            marked[0].pieces.iter().map(|p| p.1.clone()).collect::<Vec<_>>()
+        };
+        for picked in 0..shown.len() {
+            let marked = fits(&lines(&shown, inside(picked)));
+            assert!(marked.iter().any(|text| text == SETTINGS[picked].label));
         }
-        let lines = lines(&shown, uma);
+        for (top, (name, _)) in sections().iter().enumerate() {
+            let marked = fits(&lines(&shown, Place { top, ..TOP }));
+            assert!(marked.iter().any(|text| text == name));
+        }
+        let lines = lines(&shown, inside(uma));
         let texts: Vec<&str> = lines.iter().flat_map(|l| l.pieces.iter().map(|p| p.1.as_str())).collect();
         assert!(texts.contains(&"< off >") && texts.contains(&"* restart"));
         assert!(texts.contains(&"Changed: applies the next time the game starts."));
-        // (With the list longer than its rows, a setting held by the
-        // environment is looked at where it is in view: picked.)
-        let held = super::lines(&shown, at("hud"));
+        let held = super::lines(&shown, inside(at("hud")));
         let texts: Vec<&str> = held.iter().flat_map(|l| l.pieces.iter().map(|p| p.1.as_str())).collect();
         assert!(texts.contains(&"environment"));
+        // the list of sections says which hold a change for the next start
+        let top = super::lines(&shown, Place { top: section_of(uma), ..TOP });
+        assert!(top.iter().any(|l| l.pieces.iter().any(|p| p.1 == "* restart")));
     }
 
     #[test]
@@ -497,16 +670,19 @@ mod tests {
     }
 
     #[test]
-    fn the_preset_heads_the_first_section() {
-        let lines = lines(&shown(), at(crate::PRESET));
-        assert_eq!(lines[1].pieces[0].1, SETTINGS[0].section.to_uppercase());
-        assert!(lines[2].pieces.iter().any(|(_, text, _)| text == "Preset"));
-        assert_eq!(lines[2].paper, PICKED_PAPER);
+    fn the_preset_heads_the_list_of_sections() {
+        let top = lines(&shown(), TOP);
+        assert!(top[1].pieces.iter().any(|(_, text, _)| text == SETTINGS[0].section));
+        assert_eq!(top[1].paper, PICKED_PAPER);
+        let inside = lines(&shown(), inside(at(crate::PRESET)));
+        assert_eq!(inside[0].pieces[0].1, format!("SETTINGS > {}", SETTINGS[0].section.to_uppercase()));
+        assert!(inside[1].pieces.iter().any(|(_, text, _)| text == "Preset"));
+        assert_eq!(inside[1].paper, PICKED_PAPER);
     }
 
     #[test]
     fn the_menu_is_sized_to_the_frame() {
-        let rows = lines(&shown(), 0).len();
+        let rows = lines(&shown(), TOP).len();
         assert_eq!(scale_for(rows, 3840, 2160), Some(6));
         assert_eq!(scale_for(rows, 1920, 1080), Some(3));
         assert_eq!(scale_for(rows, 1280, 720), Some(2));

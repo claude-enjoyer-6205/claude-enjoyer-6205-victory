@@ -55,7 +55,7 @@ presets cover the same settings: `render_resolution`, `render_scale`,
   1.0, `upscale_mode` performance, every covered
   `game_*` setting `game`.
 - **performance**: `render_resolution` 1920x1080, `render_scale` 0.75,
-  `upscale_mode` performance; `game_lod_scale` 0.6,
+  `upscale_mode` performance; `level_of_detail` 0.50,
   `game_small_cull` 2.0, `game_grass_lod` 0.5, `game_grass_shadows` low,
   `game_trees` low, `game_tree_tessellation` off, `game_sun_shadows` medium
   (the title's medium sun shadow map is smaller than its low one: 1280
@@ -101,7 +101,11 @@ Both presets have `upscale_mode` at its default, so that makes no difference.
 | Key | Switch | Values | Default | Applies |
 |-----|--------|--------|---------|---------|
 | `preset` | `VICTORY_PRESET` (sets the settings below; see Presets) | custom, balanced, performance | custom | live |
-| `ambient_level` | `VICTORY_AMBIENT` | 0 to 2 (0: off) | 0.60 | live |
+| `ambient_level` | `VICTORY_AMBIENT` | 0 to 2 (0: off) | 0.30 | live |
+| `ambient_with_rt` | `VICTORY_AMBIENT_WITH_RT` | on, off | on | live |
+| `reflect_with_rt` | `VICTORY_REFLECT_WITH_RT` | on, off | on | live |
+| `reflect_hold` | `VICTORY_AMBIENT_REFLECT` | 0.1 to 4 | 2.0 | live |
+| `reflect_floor_hold` | `VICTORY_AMBIENT_REFLECT_SCREEN` | 0.05 to 2 | 0.50 | live |
 | `ambient_shade` | `VICTORY_AMBIENT_SHADE` (strength) | 0 to 1 | 1.0 | live |
 | `fullscreen` | `VICTORY_FULLSCREEN` | on, off | on | live |
 | `hud` | `VICTORY_HUD` | on, off | on | live |
@@ -132,6 +136,7 @@ Both presets have `upscale_mode` at its default, so that makes no difference.
 | `texture_stage_mb` | `VICTORY_TEXTURE_STAGE_MB` | 32 to 1024 | 256 | live |
 | `texture_catchup` | `VICTORY_TEXTURE_CATCHUP` | on, off | on | live |
 | `driver_background` | `VICTORY_D3D12_BACKGROUND` | on, off | on | restart |
+| `level_of_detail` | `VICTORY_LOD_LEVEL` (writes the title's lodScale global) | 0.3 to 1 | 1.00 | live |
 | `skip_intro` | `VICTORY_AUTO_ENGAGE` (and the launcher's `-skipToIIS`) | on, off | on | restart |
 | `kbm_controls` | `VICTORY_KBM_GTA` | on, off | on | live |
 | `mouse_sensitivity` | `VICTORY_MOUSE_SENS` | 0.1 to 5 | 1.0 | live |
@@ -352,8 +357,11 @@ What they do:
   stretch. `frame_gen_debug` draws AMD's marks on the frames it makes
   (coloured bars at the sides, and a mark where it starts afresh).
 - **Performance.** `unified_memory` lets an APU's GPU read title memory in
-  place; it needs the launcher's preloaded shim, so the launcher reads this
-  one from the file itself. `auto` (the default) is on under Wine when the
+  place; it needs the patched driver or the preloaded shim, both of which
+  the launcher sets up, so the launcher reads this one from the file itself.
+  With the patched RADV built (`docs/unified-memory.md`), the launcher
+  exports `VICTORY_UNIFIED=1` and `VICTORY_UMA=0` outright unless the line
+  says `off`, and what follows about the shim does not apply. `auto` (the default) is on under Wine when the
   shim is loaded into the process and off otherwise; the runtime tells by
   the shim's counters file. `on` asks for it without the shim too (the host
   then hands back copies), and `off` turns it off. The switch takes the same
@@ -527,9 +535,12 @@ debugging switches.
 ## Launchers
 
 A launcher decides what must be decided before the runtime starts: whether to
-preload the unified-memory shim (`unified_memory`: for `auto`, no line, or
-`on`, preload it and leave the switch to the runtime; for `off`, not), and
+use the patched driver or preload the unified-memory shim
+(`unified_memory`: the Linux launcher uses it only for `on`; then it picks the patched RADV if
+it is built, exporting `VK_DRIVER_FILES`, `VICTORY_UNIFIED=1` and
+`VICTORY_UMA=0` outright and not as defaults, else preload the shim and
+leave the switch to the runtime; for `auto`, no line, or `off`, neither), and
 whether to pass the argument that skips the intro films (`skip_intro`). It
-reads those two lines from the same file, with the same order of
+reads those lines (and `upscale_mode`) from the same file, with the same order of
 precedence, and names the defaults it exports in
 `VICTORY_SETTINGS_DEFAULTED`.

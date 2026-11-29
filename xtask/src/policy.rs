@@ -18,6 +18,8 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
     // The Linux-side helpers' C sources (`tools/uma-shim`).
     "c",
+    // Text patches of open-source projects (`tools/linux/patches`: the RADV patch).
+    "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

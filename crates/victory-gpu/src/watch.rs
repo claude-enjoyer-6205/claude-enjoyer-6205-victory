@@ -663,6 +663,11 @@ thread_local! {
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    // Driver memory shown at the title's addresses (`crate::um`): the host's
+    // write watch does not see it (VIctory-xmem `watch.rs`).
+    if crate::um::blind(first * PAGE, last * PAGE) {
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -713,6 +718,44 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
+/// Whether a submission's askings are made on several threads at once
+/// (`VICTORY_ASK_SPREAD=1`; off by default; `VICTORY_AB` flips it live): the
+/// same askings of the same ranges, all held by the asking thread meanwhile
+/// ([`Asking::hold_all`]), so what is answered is the same. The runs of
+/// [`ask_ahead`] and the ranges [`ask_rest`] asks alone; not the blocks of
+/// [`ask_once_quiet`]. Works beside `VICTORY_ASK_BESIDE` (which moves the
+/// whole asking off the submitting thread, still one asking after another).
+/// From zocram4cc/victory-linux-perf (watch.rs `spread`); their pool is the
+/// one for bytes under flights, ours one of its own ([`crate::land::each_ask`]).
+fn spread() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_SPREAD") {
+        return on;
+    }
+    // Read here: askings on several threads.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
+}
+
+/// `each(i)` for every `i` below `n`, on the threads kept for askings if
+/// [`spread`] and there are enough; what each returns, in order.
+fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    spread_each_as(n >= 4 && spread(), n, each)
+}
+
+/// [`spread_each`], spread or not.
+fn spread_each_as<T: Send>(spread: bool, n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if !spread {
+        return (0..n).map(each).collect();
+    }
+    let out: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    crate::land::each_ask(n, &|i| {
+        let v = each(i);
+        *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    });
+    out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
@@ -745,6 +788,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -757,8 +801,17 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        runs.push(i..k);
         i = k;
+    }
+    // (`VICTORY_ASK_SPREAD`) The runs on several threads, answers in order.
+    for (a, w) in spread_each(runs.len(), |r| {
+        let (mut a, mut w) = (Vec::new(), Vec::new());
+        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+        (a, w)
+    }) {
+        asked.extend(a);
+        written.extend(w);
     }
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
@@ -887,8 +940,169 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         ask_once_quiet(ranges);
         return;
     }
+    if one_wave() {
+        ask_one_wave(ranges);
+        return;
+    }
     ask_ahead(ranges);
     ask_rest(ranges);
+}
+
+/// `VICTORY_ASK_ONE_WAVE=1` (off by default; `VICTORY_AB` flips it live, in
+/// release builds too): the submission's one asking ([`ask_once`]) is one
+/// wave over the threads kept for askings ([`crate::land::each_ask`]): the
+/// runs [`ask_ahead`] would ask and the ranges [`ask_rest`] would ask alone
+/// (those cut into 16 MiB pieces) together, held once, under one number,
+/// in place of two passes one after the other on the asking thread.
+///
+/// Not with [`quiet_frames`] (`VICTORY_ASK_QUIET`, and so `VICTORY_ASK_NARROW`
+/// and `VICTORY_ASK_ALONE_NARROW`): [`ask_once_quiet`] asks by blocks and is
+/// left as it is. It does not need `VICTORY_ASK_SPREAD` (which spreads the
+/// two passes, each on its own) and takes its place when both are set.
+/// Works beside the host's `VICTORY_ASK_BESIDE`: the wave is then started by
+/// the thread that asks beside the submitting one; [`ask_more`] is unchanged.
+///
+/// From zocram4cc/victory-linux-perf 4d590bde6 (after Some1sm/clankerVI
+/// 802160fdd, wave 31; adapted there by ZeroCopy). They measured -3.0 ms
+/// median in-run (5 matched pairs), prep 34.3 -> 32.7, on a Wine whose
+/// `NtGetWriteWatch` scans outside `virtual_mutex`; under a stock Wine the
+/// askings still meet in that lock. Here: the wave is spread whether
+/// `VICTORY_ASK_SPREAD` is set or not; our asking has no texture ranges of
+/// its own; and what the wave leaves unheld (the pieces of a run the kernel
+/// refused down to one, a range one of whose 16 MiB pieces it refused) is
+/// asked alone afterwards, as `ask_rest` asked it (theirs left those to
+/// [`writes`], which asks at every flush).
+fn one_wave() -> bool {
+    #[cfg(test)]
+    if ONE_WAVE_IN_TEST.get() {
+        return true;
+    }
+    crate::opted_live!("VICTORY_ASK_ONE_WAVE")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`one_wave`], for what this thread does.
+    static ONE_WAVE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `ranges` in order, those that overlap or touch joined: a range asked in
+/// pieces is held whole ([`Ahead::holds`] looks for one range holding all
+/// of it).
+fn joined_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        match out.last_mut() {
+            Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
+            _ => out.push((first, last)),
+        }
+    }
+    out
+}
+
+/// The most of a range lying alone that one job of the wave asks: 16 MiB.
+const WAVE_CHUNK: usize = (16 << 20) / PAGE;
+
+/// ([`one_wave`]) Asks the kernel about `pieces` (page ranges, sorted,
+/// distinct) in one wave, the caller holding all pages ([`Asking`]): the
+/// page ranges asked (each piece the kernel answered for lies in one of
+/// them) and the pages found written.
+fn wave_asked(pieces: &[(usize, usize)], spread: bool) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    enum Task {
+        Run(std::ops::Range<usize>),
+        Chunk(usize, usize),
+    }
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        // The runs of `ask_ahead`.
+        while k < pieces.len() && pieces[k].0 <= last + AHEAD_GAP && last.max(pieces[k].1) - first <= AHEAD_MAX {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        if k - i >= 2 {
+            tasks.push(Task::Run(i..k));
+        } else {
+            // A range alone, as `ask_rest` asks it, in pieces.
+            let mut p = first;
+            while p < last {
+                let next = (p + WAVE_CHUNK).min(last);
+                tasks.push(Task::Chunk(p, next));
+                p = next;
+            }
+        }
+        i = k;
+    }
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for (a, w) in spread_each_as(spread && tasks.len() >= 4, tasks.len(), |t| {
+        let (mut a, mut w) = (Vec::new(), Vec::new());
+        match &tasks[t] {
+            Task::Run(run) => ask_run(&pieces[run.clone()], &mut a, &mut w),
+            &Task::Chunk(first, last) => {
+                if let Some(pages) = kernel_written(first, last) {
+                    w = pages;
+                    a.push((first, last));
+                }
+            }
+        }
+        (a, w)
+    }) {
+        asked.extend(a);
+        written.extend(w);
+    }
+    // What the wave does not hold, alone and whole, each once: the pieces
+    // of a run the kernel refused, a range it refused a piece of.
+    let mut held = Ahead::new();
+    held.set(joined_ranges(asked));
+    let mut more: Vec<(usize, usize)> = Vec::new();
+    for &(first, last) in pieces {
+        if !held.holds(first, last)
+            && !more.iter().any(|&(a, b)| a <= first && last <= b)
+            && let Some(pages) = kernel_written(first, last)
+        {
+            written.extend(pages);
+            more.push((first, last));
+        }
+    }
+    let mut asked = held.take();
+    asked.append(&mut more);
+    (asked, written)
+}
+
+/// [`ask_ahead`] and [`ask_rest`] of `ranges` as one wave ([`one_wave`]);
+/// the asking stands.
+fn ask_one_wave(ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    pieces.sort_unstable();
+    pieces.dedup();
+    let _all = Asking::hold_all();
+    let (asked, written) = wave_asked(&pieces, true);
+    // The number is taken after the answers, as `ask_rest` takes its own.
+    if port_journal() {
+        // Renderer port #7: noted shared first (see `ask_ahead`).
+        let now = note_shared(&written);
+        let mut j = journal_mut();
+        j.ahead_asked = now;
+        j.kept = !asked.is_empty();
+        j.ahead.set(asked);
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.notes.note(page, parts, now);
+    }
+    j.kept = !asked.is_empty();
+    j.ahead.set(asked);
 }
 
 /// With [`once`], while the submission's asking stands: `ranges` are asked
@@ -920,17 +1134,39 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // asked here go into `ahead` as they are found.
     let mut held_ahead = Ahead::new();
     held_ahead.set(std::mem::take(&mut ahead));
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) || refused_as_view(start, end) {
-            continue;
+    if spread() {
+        // (`VICTORY_ASK_SPREAD`) Those not held ahead, each once, gathered
+        // first, then asked on several threads.
+        let mut alone: Vec<(usize, usize)> = Vec::new();
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) || refused_as_view(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !held_ahead.holds(first, last) && !alone.iter().any(|&(a, b)| a <= first && last <= b) {
+                alone.push((first, last));
+            }
         }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last)
-            && !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
+        let answers = spread_each(alone.len(), |r| kernel_written(alone[r].0, alone[r].1));
+        for (&range, found) in alone.iter().zip(answers) {
+            if let Some(pages) = found {
+                written.extend(pages);
+                ahead.push(range);
+            }
+        }
+    } else {
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) || refused_as_view(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !held_ahead.holds(first, last)
+                && !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+                && let Some(pages) = kernel_written(first, last)
+            {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
         }
     }
     ahead.append(&mut held_ahead.take());
@@ -3366,6 +3602,11 @@ fn is_view(start: usize, end: usize) -> bool {
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
     let mut at = start;
     loop {
+        // Driver memory shown at the title's addresses (`crate::um`) is
+        // private memory to the host, a view to us (VIctory-xmem).
+        if crate::um::holds(at, 1) {
+            return true;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -4141,7 +4382,7 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0
         && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
+        && (info.Type == MEM_MAPPED || crate::um::holds(at, 1))
         && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
 }
 
@@ -4213,6 +4454,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // (`VICTORY_CARD_MAPPED_CACHE`) Pages found readable there are found again.
+    crate::host::card_steps::title_memory_gone(at, len);
     // (`VICTORY_ASK_QUIET`) Memory there anew is neither quiet nor asked.
     quiet_forget(at, len);
     crate::texture::events::note(crate::texture::events::Source::Remap, at, len);
@@ -4227,6 +4470,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // (`VICTORY_CARD_MAPPED_CACHE`) Pages found readable there are found again.
+    crate::host::card_steps::title_memory_gone(at, len);
     // (`VICTORY_ASK_QUIET`) Memory there anew is neither quiet nor asked.
     quiet_forget(at, len);
     crate::texture::events::note(crate::texture::events::Source::Remap, at, len);
@@ -4255,6 +4500,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (`VICTORY_CARD_MAPPED_CACHE`) Pages found readable there are found again.
+    crate::host::card_steps::title_memory_gone(at, len);
     crate::wc::freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4672,6 +4919,99 @@ mod tests {
     /// The quiet askings' state is one for the process, and a round is cut
     /// by an asking in another frame: their tests run one at a time.
     static QUIET_TESTS: Mutex<()> = Mutex::new(());
+
+    /// (`VICTORY_ASK_ONE_WAVE`) The one wave asks what the two passes ask: a
+    /// run of two ranges, a 40 MiB range alone (in pieces) with a write near
+    /// its end, a range part of which the kernel refuses; spread or not.
+    #[test]
+    fn one_wave_asks_what_the_two_passes_ask() {
+        const MIB: usize = 1 << 20;
+        for spread in [false, true] {
+            // SAFETY: a fresh write-watched allocation, freed at the end.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null(), 200 * MIB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(p, 0);
+            // Not write-watched: the kernel refuses it.
+            // SAFETY: a fresh allocation, freed at the end.
+            let plain = unsafe { VirtualAlloc(std::ptr::null(), MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(plain, 0);
+            let a = p.next_multiple_of(MIB) / PAGE;
+            let mib = MIB / PAGE;
+            let run = [(a, a + 1), (a + 3, a + 4)];
+            let alone = (a + 70 * mib, a + 110 * mib);
+            let far = (a + 180 * mib, a + 180 * mib + 1);
+            let refused = (plain.div_ceil(PAGE), plain.div_ceil(PAGE) + 2);
+            let mut pieces = vec![run[0], run[1], alone, far, refused];
+            pieces.sort_unstable();
+            let _ = kernel_written(a, a + 190 * mib);
+            // SAFETY: committed pages of ours.
+            unsafe {
+                ((run[1].0 * PAGE + 8) as *mut u8).write(1);
+                (((a + 109 * mib) * PAGE + 8) as *mut u8).write(1);
+                ((far.0 * PAGE + 2 * KERNEL_PAGE) as *mut u8).write(1);
+            }
+            let (asked, written) = {
+                let _all = Asking::hold_all();
+                wave_asked(&pieces, spread)
+            };
+            // SAFETY: our allocations.
+            unsafe {
+                VirtualFree(p as *mut _, 0, MEM_RELEASE);
+                VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+            }
+            let mut held = Ahead::new();
+            held.set(asked.clone());
+            for r in [run[0], run[1], alone, far] {
+                assert!(held.holds(r.0, r.1), "{r:?} is asked ({spread}): {asked:?}");
+            }
+            assert!(!held.holds(refused.0, refused.1), "what the kernel refuses is left to `writes` ({spread})");
+            // The range alone is held whole, though asked in three pieces.
+            assert!(asked.contains(&alone), "{asked:?} ({spread})");
+            let mut written = written;
+            written.sort_unstable();
+            assert_eq!(written, [(run[1].0, 1), (a + 109 * mib, 1), (far.0, 1 << 2)], "({spread})");
+        }
+        assert_eq!(joined_ranges(vec![(8, 12), (0, 4), (4, 8), (20, 24), (21, 22)]), [(0, 12), (20, 24)]);
+    }
+
+    /// (`VICTORY_ASK_SPREAD`) Askings made on the pool's threads answer as
+    /// those made one after another on this one, each in its place.
+    #[test]
+    fn spread_askings_answer_in_order() {
+        const N: usize = 24;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), (N + 1) * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let first = p.div_ceil(PAGE);
+        let pages: Vec<(usize, usize)> = (0..N).map(|i| (first + i, first + i + 1)).collect();
+        // Forget what the allocation's first touch left.
+        for &(a, b) in &pages {
+            let _ = kernel_written(a, b);
+        }
+        for spread in [true, false] {
+            for (i, &(a, _)) in pages.iter().enumerate() {
+                if i % 3 != 1 {
+                    // SAFETY: committed pages of ours.
+                    unsafe { ((a * PAGE + (i % 16) * KERNEL_PAGE) as *mut u8).write(1) };
+                }
+            }
+            let answers = spread_each_as(spread, N, |i| kernel_written(pages[i].0, pages[i].1));
+            assert_eq!(answers.len(), N);
+            for (i, found) in answers.into_iter().enumerate() {
+                let found = found.expect("write-watched");
+                if i % 3 == 1 {
+                    assert!(found.is_empty(), "page {i} not written ({spread})");
+                } else {
+                    assert_eq!(found, [(pages[i].0, 1u16 << (i % 16))], "page {i} ({spread})");
+                }
+            }
+        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     /// (Ported from Project Neptune VI v1.0.2's `quiet_askings_keep_their_rules`.)
     /// `VICTORY_ASK_QUIET` and its narrowings see what their rules say: a
@@ -5755,6 +6095,9 @@ mod tests {
     /// read-only, are told as written, and take writes of their own.
     #[test]
     fn a_write_opens_the_view_it_goes_through() {
+        // The fault that opens a block (a store done beside the guard leaves
+        // it read-only: `stores_and_copies_of_the_title_leave_the_guard`).
+        crate::titlewrite::STORES_IN_TEST.set(Some(false));
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
         for view in [one, two] {
@@ -5779,6 +6122,7 @@ mod tests {
         assert!(!writable(one));
         writing(one, 8);
         assert!(writable(one));
+        crate::titlewrite::STORES_IN_TEST.set(None);
         drop_views(section, &[one, two], BLOCK);
     }
 
@@ -5845,11 +6189,16 @@ mod tests {
         // A refresh between gives it its share again.
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(put(9), Beside::Done);
-        // Opened by a fault, it is told by that.
+        // Opened by a fault (not a store done beside the guard, which would
+        // leave it: `stores_and_copies_of_the_title_leave_the_guard`), it is
+        // told by that. (Set before a call, not next to the store: the
+        // compiler sees no one reading it between two settings.)
+        crate::titlewrite::STORES_IN_TEST.set(Some(false));
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         // SAFETY: a view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
         assert_eq!(put_beside(one / BLOCK, 1, |_| panic!("it is not guarded")), Beside::Cannot);
+        crate::titlewrite::STORES_IN_TEST.set(None);
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
@@ -6275,8 +6624,18 @@ mod many_askers_tests {
     }
 
     /// `port`: 0, renderer port #6 off; 1, on in all threads; 2, on in every
-    /// other thread.
+    /// other thread. Once with every faulting store opening its block, once
+    /// with the stores done beside the guards (`crate::titlewrite::store`,
+    /// the default).
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, port: u8) {
+        for stores in [false, true] {
+            writes_to_views_are_not_lost_with::<VIEWS>(rest, port, stores);
+        }
+    }
+
+    fn writes_to_views_are_not_lost_with<const VIEWS: usize>(rest: u64, port: u8, stores: bool) {
+        let stored = || crate::titlewrite::DONE[3].load(std::sync::atomic::Ordering::Relaxed);
+        let stored_before = stored();
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -6308,6 +6667,7 @@ mod many_askers_tests {
         std::thread::scope(|s| {
             if VIEWS > 1 {
                 s.spawn(move || {
+                    crate::titlewrite::STORES_IN_TEST.set(Some(stores));
                     super::REST_IN_TEST.set(rest);
                     super::PORT_GUARD_IN_TEST.set(port == 1);
                     let mut last = [0u64; VIEWS];
@@ -6339,10 +6699,16 @@ mod many_askers_tests {
             for t in 0..THREADS {
                 let (by_bits, past, title_beside) = (&by_bits, &past, &title_beside);
                 s.spawn(move || {
+                    crate::titlewrite::STORES_IN_TEST.set(Some(stores));
                     super::REST_IN_TEST.set(rest);
                     super::PORT_GUARD_IN_TEST.set(port == 1 || port == 2 && t % 2 == 1);
                     super::HOT_IN_TEST.set(if rest.is_zero() { 0 } else { 20 });
                     let mut last = [[0u64; PAGES]; VIEWS];
+                    // What a plain store writes: never what is there (a store
+                    // that leaves a guarded block as it is is no write, and
+                    // is not told: `crate::titlewrite::store`), nor the 2 and
+                    // 3 of the other ways in.
+                    let mut stamp = 3u64;
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
                         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -6392,7 +6758,8 @@ mod many_askers_tests {
                                     super::writing(word, 8);
                                     how += 4;
                                 }
-                                unsafe { (word as *mut u64).write_volatile(1) };
+                                stamp += 1;
+                                unsafe { (word as *mut u64).write_volatile(stamp) };
                             }
                         } else {
                             // Nothing written: what is asked counts as before.
@@ -6425,10 +6792,18 @@ mod many_askers_tests {
         assert!(by_bits.into_inner() > 0, "the bits answered none");
         if port != 0 {
             let after = [super::P6_FAULTS, super::P6_GUARDS].map(port6);
-            assert!(after[0] > port6_before[0] && after[1] > port6_before[1], "port 6: no fault or guard under the shared lock");
+            // (With the stores done beside the guards a fault opens a block
+            // only when it has had its share: there may be none.)
+            assert!(
+                (stores || after[0] > port6_before[0]) && after[1] > port6_before[1],
+                "port 6: no fault or guard under the shared lock (stores beside {stores}: {port6_before:?}, {after:?})"
+            );
         }
         assert!(past.into_inner() > 0, "nothing was put past the guards");
         assert!(title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
+        if stores {
+            assert!(stored() > stored_before, "no store was done beside the guards");
+        }
         // (The view stays: at its address other tests' memory would be told
         // of these writes.)
     }
@@ -6574,7 +6949,10 @@ mod many_askers_tests {
                             }
                             let (mapped, written) = writes(at, end, true).expect("a view");
                             assert!(number(&written, block) > before, "mapped and written: not told");
-                            unsafe { ((to + 9) as *mut u8).write_volatile(round as u8) };
+                            // (Never the byte that is there: a store that leaves a
+                            // guarded block as it is is no write,
+                            // `crate::titlewrite::store`.)
+                            unsafe { ((to + 9) as *mut u8).write_volatile(round as u8 + 1) };
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
                             super::title_memory_unmapping(to, PAGE);

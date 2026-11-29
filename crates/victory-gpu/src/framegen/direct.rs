@@ -704,18 +704,95 @@ fn own_list(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> windows::co
     }
 }
 
-/// Waits (at most `limit`) until `fence` reaches `value`; whether it did.
+/// Whether a wake of [`wait_fence`] is believed only once the fence itself
+/// has reached the value (on by default; `VICTORY_FRAME_GEN_FENCE_RECHECK=0`:
+/// any wake counts, as before).
+///
+/// Why: the presenting thread waits for the compute queue's generation with
+/// a limit ([`Rig::wait_compute`]: half an interval). When that runs out,
+/// its ask stays with the fence, and the event is set later, when nobody
+/// waits: the next wait on the same event that has to wait at all returns
+/// at once, whatever it waits for. Where that is the rig's last wait
+/// ([`Rig`]'s drop, when frame generation goes inactive), the texture the
+/// interface is laid over frames in and the thread's lists are let go
+/// while its last list is still to run on the card: a program of ours
+/// storing into memory that is gone. The device losses of 2026-11-27 21:10
+/// and 2026-11-28 05:10, 05:21 and 05:30 were GPU write faults from the
+/// texture pipe at the first megabyte of a 2 MiB-aligned block, the one
+/// with a log (lk-mi3) within 30 ms of "inactive (the title's frames
+/// stopped going through its upscaler)" and with a made frame "not made in
+/// time" in the half second before; all in runs with frame generation on
+/// (15 of 394 kept runs; none in the others).
+fn fence_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_GEN_FENCE_RECHECK").is_none_or(|v| v != "0"))
+}
+
+/// Wakes of [`wait_fence`] with the fence short of the value (an earlier
+/// wait's ask that outlived it), and waits that ran out, since the start.
+static STALE_WAKES: AtomicU64 = AtomicU64::new(0);
+static WAITS_RUN_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// The wait of [`wait_fence`], over what it asks of the system: `reached`
+/// (the fence is at the value), `arm` (the event is set when it gets
+/// there; whether that was taken), `wait` (waits for the event at most so
+/// long; whether it was set). With `recheck` a wake short of the value is
+/// waited over again, within `limit` in all.
+fn wait_reached(
+    mut reached: impl FnMut() -> bool,
+    mut arm: impl FnMut() -> bool,
+    mut wait: impl FnMut(Duration) -> bool,
+    limit: Duration,
+    recheck: bool,
+) -> bool {
+    if reached() {
+        return true;
+    }
+    let started = Instant::now();
+    // Asked once: the ask stands until the fence is there, and a second one
+    // for the same value would set the event twice, the second time for
+    // the next wait (run loss-fg1: a wake short of its value every frame
+    // from the first one on).
+    if !arm() {
+        return reached();
+    }
+    loop {
+        let woke = wait(limit.saturating_sub(started.elapsed()));
+        if reached() {
+            return true;
+        }
+        if !woke {
+            WAITS_RUN_OUT.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        // Set by an ask this wait did not make.
+        let n = STALE_WAKES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                since_start = n,
+                recheck,
+                "frame generation (direct): a fence wait was woken short of its value (an earlier wait's ask that outlived it); VICTORY_FRAME_GEN_FENCE_RECHECK=0 takes such a wake for the fence, as before"
+            );
+            crate::host::trail_own(|| format!("frame generation (direct): a fence wait woken short of its value, {n} since the start (recheck {recheck})"));
+        }
+        if !recheck {
+            return true;
+        }
+    }
+}
+
+/// Waits (at most `limit`) until `fence` reaches `value`; whether it did
+/// ([`fence_recheck`]).
 fn wait_fence(fence: &ID3D12Fence, event: HANDLE, value: u64, limit: Duration) -> bool {
     // SAFETY: our fence and event.
     unsafe {
-        if fence.GetCompletedValue() >= value {
-            return true;
-        }
-        if fence.SetEventOnCompletion(value, event).is_err() {
-            return false;
-        }
-        WaitForSingleObject(event, limit.as_millis().min(u128::from(u32::MAX - 1)) as u32) == WAIT_OBJECT_0
-            || fence.GetCompletedValue() >= value
+        wait_reached(
+            || fence.GetCompletedValue() >= value,
+            || fence.SetEventOnCompletion(value, event).is_ok(),
+            |left| WaitForSingleObject(event, left.as_millis().min(u128::from(u32::MAX - 1)) as u32) == WAIT_OBJECT_0,
+            limit,
+            fence_recheck(),
+        )
     }
 }
 
@@ -870,8 +947,24 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        // Its lists finished before the event goes.
-        wait_fence(&self.fence, self.event, self.value, Duration::from_secs(2));
+        // Its lists finished before the event, the lists and the texture
+        // they store into go.
+        let done = wait_fence(&self.fence, self.event, self.value, Duration::from_secs(2));
+        crate::host::trail_own(|| {
+            format!(
+                "frame generation (direct): the presenting thread's lists and its texture let go; its last list (fence value {}) had {}",
+                self.value,
+                if done { "run" } else { "NOT run after 2 s: they are kept instead" }
+            )
+        });
+        if !done && fence_recheck() {
+            // Still to run, for all we know: what it names is never let go
+            // (a reference each, kept).
+            std::mem::forget(self.lay.clone());
+            for own in &self.lists {
+                std::mem::forget((own.allocator.clone(), own.list.clone()));
+            }
+        }
         // SAFETY: the rig's own event, not used after this.
         unsafe {
             let _ = CloseHandle(self.event);
@@ -1213,9 +1306,10 @@ impl Direct {
             let _ = thread.join();
             *lock(&self.shared.state) = State::default();
         }
-        wait_fence(&self.fence, self.event, self.fenced, Duration::from_secs(2));
-        if let Some(c) = &self.compute {
-            wait_fence(&c.fence, self.event, c.value, Duration::from_secs(2));
+        let ours = wait_fence(&self.fence, self.event, self.fenced, Duration::from_secs(2));
+        let compute = self.compute.as_ref().is_none_or(|c| wait_fence(&c.fence, self.event, c.value, Duration::from_secs(2)));
+        if !(ours && compute) {
+            crate::host::trail_own(|| format!("frame generation (direct): stopped with work still on the card after 2 s (our queue done: {ours}, the compute queue: {compute})"));
         }
     }
 
@@ -1224,6 +1318,7 @@ impl Direct {
     fn deactivate(&mut self, why: &str) {
         if self.active {
             tracing::info!("frame generation (direct): inactive ({why})");
+            crate::host::trail_own(|| format!("frame generation (direct): inactive ({why})"));
             crate::fgstat::set_frame_generation(0);
             crate::frame::GENERATING.store(1, Ordering::Relaxed);
             self.active = false;
@@ -1240,6 +1335,7 @@ impl Direct {
             // is in the air.
             unsafe { (self.api.destroy)(&mut *g.context, std::ptr::null()) };
             tracing::info!("frame generation (direct): its context was let go");
+            crate::host::trail_own(|| "frame generation (direct): its context was let go".to_owned());
         }
     }
 
@@ -1946,7 +2042,68 @@ fn texture(device: &ID3D12Device, size: (u32, u32), format: DXGI_FORMAT, state: 
 
 #[cfg(test)]
 mod tests {
-    use super::{Camera, Steady, Vblank};
+    use super::{Camera, Steady, Vblank, wait_reached};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// The event is set by an ask an earlier wait left behind (it ran out):
+    /// the wait goes on until the fence is there, and says so only then.
+    #[test]
+    fn a_fence_wait_woken_by_an_older_ask_waits_on() {
+        let (wakes, armed) = (Cell::new(0), Cell::new(0));
+        // The fence gets there with the second wake.
+        let done = wait_reached(
+            || wakes.get() >= 2,
+            || {
+                armed.set(armed.get() + 1);
+                true
+            },
+            |_| {
+                wakes.set(wakes.get() + 1);
+                true
+            },
+            Duration::from_secs(2),
+            true,
+        );
+        assert!(done);
+        assert_eq!((wakes.get(), armed.get()), (2, 1), "asked once");
+        // As before: the first wake is taken for the fence.
+        let wakes = Cell::new(0);
+        let done = wait_reached(
+            || wakes.get() >= 2,
+            || true,
+            |_| {
+                wakes.set(wakes.get() + 1);
+                true
+            },
+            Duration::from_secs(2),
+            false,
+        );
+        assert!(done, "the old wait says done");
+        assert_eq!(wakes.get(), 1, "although the fence is not there");
+    }
+
+    /// A wait that runs out says so; one whose fence is there asks nothing.
+    #[test]
+    fn a_fence_wait_runs_out_or_needs_no_wait() {
+        assert!(!wait_reached(|| false, || true, |_| false, Duration::from_millis(1), true));
+        assert!(wait_reached(|| true, || panic!("not asked"), |_| panic!("not waited"), Duration::from_secs(2), true));
+        // Woken again and again short of the value: over when the limit is.
+        let waits = Cell::new(0);
+        let done = wait_reached(
+            || false,
+            || true,
+            |left| {
+                waits.set(waits.get() + 1);
+                std::thread::sleep(Duration::from_millis(2));
+                !left.is_zero()
+            },
+            Duration::from_millis(20),
+            true,
+        );
+        assert!(!done);
+        assert!(waits.get() > 1);
+    }
 
     #[test]
     fn presents_aimed_at_refreshes_are_a_refresh_apart() {

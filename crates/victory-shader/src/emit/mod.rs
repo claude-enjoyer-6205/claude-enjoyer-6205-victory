@@ -120,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, raw_typed_loads, set_host_max_wave, set_host_rdna};
+pub use lower::{code_table_after, host_settings, raw_typed_loads, set_host_max_wave, set_host_rdna};
 
 /// The stack for threads that make host pipelines from translated shaders.
 /// vkd3d-proton converts DXIL on the calling thread, recursively over its
@@ -227,6 +227,52 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+thread_local! {
+    /// See [`with_early_depth_named`].
+    static EARLY_DEPTH_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (vibr 34ceddaa6) Runs `f` (a translation) with the program taken as one named in
+/// `VICTORY_EARLY_DEPTH_FOR` ([`early_depth_named`]) when `on`: with `VICTORY_EARLY_DEPTH=named`
+/// or `=rule`, a pixel program the console tests depth for before it runs then declares that
+/// test on the host too (see `lower::EarlyDepth`).
+pub fn with_early_depth_named<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = EARLY_DEPTH_NAMED.replace(on);
+    let r = f();
+    EARLY_DEPTH_NAMED.set(was);
+    r
+}
+
+/// Whether the program whose container's hash (blake3, in hex, as the log names shaders) is
+/// `hash` is one of those named in `VICTORY_EARLY_DEPTH_FOR`: hashes or their beginnings,
+/// separated by commas. Unset: none.
+pub fn early_depth_named(hash: &str) -> bool {
+    static FOR: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let named = FOR.get_or_init(|| {
+        std::env::var("VICTORY_EARLY_DEPTH_FOR")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    hash_named(named, hash)
+}
+
+/// Whether `hash` is one of `named` (lower case): a name is the hash or its beginning, and a
+/// hash of at least 16 digits (what a replay knows) is the beginning of a longer name.
+fn hash_named(named: &[String], hash: &str) -> bool {
+    let hash = hash.to_lowercase();
+    named.iter().any(|h| hash.starts_with(h.as_str()) || hash.len() >= 16 && h.starts_with(hash.as_str()))
+}
+
+/// Whether some program is named in `VICTORY_EARLY_DEPTH_FOR` ([`early_depth_named`]): a
+/// caller hashes containers only then.
+pub fn early_depth_names_any() -> bool {
+    static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANY.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH_FOR").is_some_and(|v| !v.is_empty()))
+}
+
 /// The ray-tracing node test (`image_bvh_intersect_ray`) hits nothing
 /// (`VICTORY_RT_MISS`, on unless `0`): a box node has no child and any
 /// other node is a miss, so every traversal ends at its root (edsuuu/VI-BR-PORT
@@ -245,6 +291,46 @@ pub fn rt_miss() -> bool {
     #[cfg(not(test))]
     let on = |v: Option<std::ffi::OsString>| v.is_none_or(|v| v != "0");
     *ON.get_or_init(|| on(std::env::var_os("VICTORY_RT_MISS")))
+}
+
+/// Whether the console's legacy multiplies (`v_mul_legacy_f32`,
+/// `v_mac_legacy_f32`, `v_mad_legacy_f32`: `0 × anything = 0`, as in D3D9)
+/// are written as plain multiplies, without the test for a zero factor and
+/// the select behind it (`VICTORY_LEGACY_MUL_PLAIN`; on by default, `=0` keeps the test).
+///
+/// What changes with it on: `0 × infinity` and `0 × NaN` are NaN, not 0, and
+/// a denormal factor no longer counts as 0 (Marvisak/VIctory#682 was that
+/// rule). A program that leans on the legacy rule (a weight of 0 that masks
+/// a term which overflowed) gets a NaN, which spreads to what is computed
+/// from it: black or bright pixels and flashes are what to look for.
+///
+/// From nyoothing/VIctory e0e549a20 (GPL-3.0), which measured +2.6 frames a
+/// second with it on an RX 9070 XT (RDNA 4, where it is on in its launcher
+/// outside of safe mode). There it is in force on AMD cards only; here on
+/// any host that asks for it. Not measured here: on RDNA this tree already
+/// leaves the test out wherever the factors are known to be finite
+/// ([`rdna::LEGACY`]), so less is left to win.
+///
+/// Part of the translation: the shader cache keys on it when it is on
+/// (`victory-gpu`'s does), and only then, so the translations cached
+/// without it keep their key. Read once: translations and the pipelines
+/// made of them are kept, so it cannot change while the title runs, and it
+/// is not one of `VICTORY_AB`'s switches. Each value has its own cache; the
+/// first run with it translates every shader again.
+pub fn legacy_mul_plain() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_LEGACY_MUL_PLAIN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| legacy_mul_plain_from(std::env::var_os("VICTORY_LEGACY_MUL_PLAIN").as_deref()))
+}
+
+/// [`legacy_mul_plain`] of the variable's value: on unless `0` (the default
+/// since 2026-11-28: two pairs of runs on the Strix Halo APU under RADV,
+/// 35.0/34.7 against 33.8/33.5 ms a frame, the fixed scene's picture the same).
+fn legacy_mul_plain_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -456,7 +542,21 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+///
+/// A pixel program whose killed lanes, going on with their live quad
+/// ([`structure`]), reach a lane test of a constant mask the lowering cannot
+/// make is translated once more with them leaving at the kill, as before
+/// (`structure::without_live_quads`): 13 of the title's programs.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    match translate_retried(container) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
+            structure::without_live_quads(|| translate_retried(container))
+        }
+        other => other,
+    }
+}
+
+fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1140,6 +1240,29 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 #[cfg(test)]
 mod tests {
     use super::bitcode::Attr;
+
+    /// `VICTORY_LEGACY_MUL_PLAIN`: `1` alone turns it on; and the variable
+    /// is among those the translation's fingerprint names.
+    #[test]
+    fn legacy_mul_plain_is_on_unless_0() {
+        use std::ffi::OsStr;
+        assert!(super::legacy_mul_plain_from(None));
+        assert!(!super::legacy_mul_plain_from(Some(OsStr::new("0"))));
+        for on in ["", "1", "2", "on"] {
+            assert!(super::legacy_mul_plain_from(Some(OsStr::new(on))), "{on:?}");
+        }
+        assert!(env!("VICTORY_SHADER_SWITCHES").split(',').any(|name| name == "VICTORY_LEGACY_MUL_PLAIN"));
+    }
+
+    /// A test's choice is what the translator goes by, on its thread.
+    #[test]
+    fn legacy_mul_plain_follows_the_test_hook() {
+        let was = super::lower::TEST_LEGACY_MUL_PLAIN.replace(Some(true));
+        assert!(super::legacy_mul_plain());
+        super::lower::TEST_LEGACY_MUL_PLAIN.set(Some(false));
+        assert!(!super::legacy_mul_plain());
+        super::lower::TEST_LEGACY_MUL_PLAIN.set(was);
+    }
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 
@@ -3444,6 +3567,43 @@ mod early_depth_tests {
         assert!(!super::lower::early_depth(&ps(0x1150), &[]));
         assert!(!super::lower::early_depth(&ps(0x1050), &[el("SV_StencilRef", 20, 1)]));
         assert!(!super::lower::early_depth(&StageIo::None, &[]));
+
+        // (vibr 34ceddaa6) The modes. Unset is every program with the bit, as above.
+        use super::lower::{EarlyDepth, TEST_EARLY_DEPTH};
+        let target = || el("SV_Target", 16, 4);
+        let moded = |db: u32, mode, named: bool| {
+            TEST_EARLY_DEPTH.set(Some(mode));
+            let dxil = super::with_early_depth_named(named, || emitted(&color, target(), db));
+            TEST_EARLY_DEPTH.set(None);
+            dxil
+        };
+        let late = emitted(&color, target(), 0x0450);
+        let early = emitted(&color, target(), 0x1450);
+        assert_eq!(moded(0x1450, EarlyDepth::Wide, false), early);
+        // `=0`: none, named or not.
+        assert_eq!(moded(0x1450, EarlyDepth::Off, true), late);
+        // `=named`: only a named one, and then only with the console's bit.
+        assert_eq!(moded(0x1450, EarlyDepth::Named, false), late);
+        assert_eq!(moded(0x1450, EarlyDepth::Named, true), early);
+        assert_eq!(moded(0x0450, EarlyDepth::Named, true), late);
+        // `=rule`: a program that writes no view is not picked unless named.
+        assert_eq!(moded(0x1450, EarlyDepth::Rule, false), late);
+        assert_eq!(moded(0x1450, EarlyDepth::Rule, true), early);
+        assert!(super::lower::early_depth_rule(&ps(0x1450), true));
+        assert!(!super::lower::early_depth_rule(&ps(0x1450), false));
+        assert!(!super::lower::early_depth_rule(&StageIo::None, true));
+    }
+
+    /// A name in `VICTORY_EARLY_DEPTH_FOR` matches the container's hash by its beginning, as
+    /// the logs (all 64 digits) and the replay (16) give it.
+    #[test]
+    fn names_match_hashes_by_their_beginning() {
+        let named = ["d16aa6328e7f5025".to_owned(), "00ae3e9b98a0ae26ab".to_owned()];
+        assert!(super::hash_named(&named, "D16AA6328E7F5025aa"));
+        assert!(super::hash_named(&named, "00ae3e9b98a0ae26"));
+        assert!(!super::hash_named(&named, "00ae3e9b"));
+        assert!(!super::hash_named(&named, "088013d3dd53cab2"));
+        assert!(!super::hash_named(&[], "d16aa6328e7f5025"));
     }
 }
 

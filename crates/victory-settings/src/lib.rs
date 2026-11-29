@@ -98,10 +98,50 @@ pub const SETTINGS: &[Setting] = &[
         label: "Ambient light",
         env: "VICTORY_AMBIENT",
         kind: Kind::Number { min: 0.0, max: 2.0, step: 0.05, decimals: 2 },
-        default: "0.60",
+        default: "0.30",
         live: true,
         section: "Lighting",
-        help: "Stand-in for indirect light while the title's rays do not run. 0: off.",
+        help: "Stand-in for indirect light (with rays too: Ambient with rays). 0: off.",
+    },
+    Setting {
+        key: "ambient_with_rt",
+        label: "Ambient with rays",
+        env: "VICTORY_AMBIENT_WITH_RT",
+        kind: ON_OFF,
+        default: "on",
+        live: true,
+        section: "Lighting",
+        help: "Ambient light while rays run: lights people indoors at night, by the light around.",
+    },
+    Setting {
+        key: "reflect_with_rt",
+        label: "Limit reflections with rays",
+        env: "VICTORY_REFLECT_WITH_RT",
+        kind: ON_OFF,
+        default: "on",
+        live: true,
+        section: "Lighting",
+        help: "Reflection limits also while rays run (no sky glare on floors and glass indoors).",
+    },
+    Setting {
+        key: "reflect_hold",
+        label: "Reflection limit",
+        env: "VICTORY_AMBIENT_REFLECT",
+        kind: Kind::Number { min: 0.1, max: 4.0, step: 0.1, decimals: 1 },
+        default: "2.0",
+        live: true,
+        section: "Lighting",
+        help: "Brightest reflection (glass too), times the light around. Lower: less glare.",
+    },
+    Setting {
+        key: "reflect_floor_hold",
+        label: "Floor reflection limit",
+        env: "VICTORY_AMBIENT_REFLECT_SCREEN",
+        kind: Kind::Number { min: 0.05, max: 2.0, step: 0.05, decimals: 2 },
+        default: "0.50",
+        live: true,
+        section: "Lighting",
+        help: "Brightest screen-space reflection (floors, tables), times the light around.",
     },
     Setting {
         key: "ambient_shade",
@@ -451,6 +491,16 @@ pub const SETTINGS: &[Setting] = &[
         help: "The driver recompiles shaders in the background (restart). Off is an experiment.",
     },
     Setting {
+        key: "level_of_detail",
+        label: "Level of detail",
+        env: "VICTORY_LOD_LEVEL",
+        kind: Kind::Number { min: 0.3, max: 1.0, step: 0.05, decimals: 2 },
+        default: "1.00",
+        live: true,
+        section: "Performance",
+        help: "How far the world keeps its detail. 1.00: the game's own. Lower: faster, more pop-in.",
+    },
+    Setting {
         key: "skip_intro",
         label: "Skip the intro",
         env: "VICTORY_AUTO_ENGAGE",
@@ -508,7 +558,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "game",
         live: false,
         section: "Game graphics",
-        help: "How far the world keeps its detail (lodScale). Lower: faster, nearer pop-in.",
+        help: "No effect: the game keeps its own. Use Performance > Level of detail.",
     },
     Setting {
         key: "game_grass_lod",
@@ -790,7 +840,7 @@ const BALANCED: &[(&str, &str)] = &[
     ("render_resolution", "1920x1080"),
     ("render_scale", "1.0"),
     ("upscale_mode", "performance"),
-    ("game_lod_scale", "game"),
+    ("level_of_detail", "1.00"),
     ("game_grass_lod", "game"),
     ("game_texture_lod", "game"),
     ("game_decoration_shift", "game"),
@@ -825,7 +875,7 @@ const PERFORMANCE: &[(&str, &str)] = &[
     ("render_resolution", "1920x1080"),
     ("render_scale", "0.75"),
     ("upscale_mode", "performance"),
-    ("game_lod_scale", "0.6"),
+    ("level_of_detail", "0.50"),
     ("game_grass_lod", "0.5"),
     ("game_texture_lod", "game"),
     ("game_decoration_shift", "1"),
@@ -1664,8 +1714,8 @@ mod tests {
     fn what_means_nothing_is_named_and_the_default_stands() {
         let (state, set, bad) = State::new("ambient_level = bright\nfps_cap = 30\n", &env(&[]));
         assert_eq!(bad, ["fps_cap (no such setting)", "ambient_level = bright"]);
-        assert_eq!(state.value(index("ambient_level")), "0.60");
-        assert_eq!(set_of(&set, "VICTORY_AMBIENT"), Some("0.6"));
+        assert_eq!(state.value(index("ambient_level")), "0.30");
+        assert_eq!(set_of(&set, "VICTORY_AMBIENT"), Some("0.3"));
     }
 
     #[test]
@@ -1712,7 +1762,7 @@ mod tests {
         assert!(state.pending(index("ray_tracing")));
         // a line taken out again: the default
         assert!(state.reload("").0);
-        assert_eq!(state.var("VICTORY_AMBIENT").as_deref(), Some("0.6"));
+        assert_eq!(state.var("VICTORY_AMBIENT").as_deref(), Some("0.3"));
         assert!(!state.pending(index("ray_tracing")));
     }
 
@@ -1837,7 +1887,7 @@ mod tests {
         assert_eq!(state.change(index("game_trees"), "high"), Ok(true));
         assert_eq!(state.value(index(PRESET)), "custom");
         assert_eq!(File::parse(&state.text()).get(PRESET), Some("custom"));
-        assert_eq!(state.value(index("game_lod_scale")), "0.6", "the others stay");
+        assert_eq!(state.value(index("level_of_detail")), "0.50", "the others stay");
         // and back to the preset's value: still custom (a preset is chosen, not guessed)
         state.change(index("game_trees"), "low").unwrap();
         assert_eq!(state.value(index(PRESET)), "custom");
@@ -1868,7 +1918,7 @@ mod tests {
         assert!(!state.pending(index("render_scale")), "the run starts with them");
         assert_eq!(set_of(&set, "VICTORY_RENDER_SCALE"), Some("0.75"));
         assert_eq!(set_of(&set, "VICTORY_GAME_TREES"), Some("Low"));
-        assert_eq!(state.var("VICTORY_GAME_LOD_SCALE").as_deref(), Some("0.6"));
+        assert_eq!(state.var("VICTORY_LOD_LEVEL").as_deref(), Some("0.5"));
         // a line with the preset's own value: still performance
         let (state, _, _) = State::new("preset = performance\ngame_trees = LOW\n", &env(&[]));
         assert_eq!(state.value(index(PRESET)), "performance");
@@ -1876,12 +1926,12 @@ mod tests {
         let (mut state, set, _) = State::new("preset = performance\ngame_trees = high\n", &env(&[]));
         assert_eq!(state.value(index(PRESET)), "custom");
         assert_eq!(state.value(index("game_trees")), "high");
-        assert_eq!(state.value(index("game_lod_scale")), "0.6", "the rest from the preset");
+        assert_eq!(state.value(index("level_of_detail")), "0.50", "the rest from the preset");
         assert_eq!(set_of(&set, "VICTORY_GAME_TREES"), Some("High"));
         assert!(state.take_edited() && !state.take_edited());
         let file = File::parse(&state.text());
         assert_eq!(file.get(PRESET), Some("custom"));
-        assert_eq!(file.get("game_lod_scale"), Some("0.6"));
+        assert_eq!(file.get("level_of_detail"), Some("0.50"));
         assert_eq!(file.get("game_trees"), Some("high"));
         let (again, _, _) = State::new(&state.text(), &env(&[]));
         assert_eq!(values_of(&again, PERFORMANCE)[..4], values_of(&state, PERFORMANCE)[..4]);
@@ -1911,10 +1961,10 @@ mod tests {
         assert!(state.take_edited());
         assert_eq!(File::parse(&state.text()).get("game_trees"), Some("low"));
         // the same preset, a covered line edited: custom
-        let text = state.text().replace("game_lod_scale = 0.6", "game_lod_scale = 1.0");
+        let text = state.text().replace("level_of_detail = 0.50", "level_of_detail = 1.00");
         assert!(state.reload(&text).0);
         assert_eq!(state.value(index(PRESET)), "custom");
-        assert_eq!(state.value(index("game_lod_scale")), "1.0");
+        assert_eq!(state.value(index("level_of_detail")), "1.00");
         assert!(state.take_edited());
     }
 
@@ -1934,7 +1984,7 @@ mod tests {
         init(&file);
         assert_eq!(std::env::var("VICTORY_PIPELINE_WAIT_MS").as_deref(), Ok("750"), "the file over a launcher's default");
         assert_eq!(std::env::var("VICTORY_SHARPNESS").as_deref(), Ok("0.25"), "the user's stays");
-        assert_eq!(std::env::var("VICTORY_AMBIENT").as_deref(), Ok("0.6"), "a default");
+        assert_eq!(std::env::var("VICTORY_AMBIENT").as_deref(), Ok("0.3"), "a default");
         let defaulted = std::env::var(DEFAULTED).unwrap();
         assert!(defaulted.contains("VICTORY_AMBIENT,") && !defaulted.contains("VICTORY_SHARPNESS"));
         let wait = Cached::new();

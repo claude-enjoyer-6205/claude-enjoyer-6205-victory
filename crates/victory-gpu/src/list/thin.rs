@@ -279,8 +279,8 @@ fn line_helps() -> bool {
 /// 11 to 20 ms in the slow frames, a quarter of all frames with the
 /// switches against the waits for flights).
 fn steal_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_STEAL").is_some_and(|v| v == "1"))
+    // (Live in an A/B: a half taken before a change is translated to its end.)
+    crate::opted_live!("VICTORY_THIN_STEAL")
 }
 
 /// The fewest streams of a recording still waiting for a thread to split
@@ -384,6 +384,16 @@ pub(crate) fn help(recordings: &[Arc<Recording>]) -> bool {
 fn next(me: usize) -> Work {
     let mut ready = held(&READY);
     loop {
+        // One of the threads there are more of with [`wide_on`], while it
+        // is off: only what was handed to it before, then nothing (it looks
+        // again now and then: nobody wakes it at the change).
+        if me >= BASE_THREADS.load(Relaxed) && !wide_on() {
+            if let Some(r) = ready.mine.get_mut(me).and_then(VecDeque::pop_front) {
+                return Work::Whole(r);
+            }
+            ready = WORK[me].wait_timeout(ready, std::time::Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+            continue;
+        }
         if let Some(half) = ready.halves.pop_front() {
             return Work::Half(half);
         }
@@ -514,8 +524,7 @@ fn frame_ahead(sent: u64, run: u64) -> bool {
 /// that one stood behind the short ones for a thread, and was then the last
 /// to be done, with the line of submissions standing for it.
 fn longest_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_LONGEST_FIRST").is_some_and(|v| v == "1"))
+    crate::opted_live!("VICTORY_THIN_LONGEST_FIRST")
 }
 
 /// Microseconds since the first ask.
@@ -536,8 +545,82 @@ fn clock() -> u64 {
 /// still recording, for a later submission, could be ahead of one the line
 /// stood for.
 fn submitted_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_SUBMITTED_FIRST").is_some_and(|v| v == "1"))
+    crate::opted_live!("VICTORY_THIN_SUBMITTED_FIRST")
+}
+
+/// Whether more threads translate than `VICTORY_THIN_THREADS` says
+/// (`VICTORY_THIN_WIDE=1`, off by default; live in an A/B):
+/// `VICTORY_THIN_WIDE_THREADS` of them in all (14).
+///
+/// Why: the title submits its two hundred lists in bursts; at 8 threads a
+/// frame's 250 ms of translation (of 340 there are) left recordings waiting
+/// 15 to 25 ms for a thread after their submission, and the line of
+/// submissions stood for them 8 to 10 ms a frame (`held-lists`) on a
+/// machine with 32 processors. The threads past the first ones take work
+/// only while the switch is on.
+fn wide_on() -> bool {
+    crate::opted_live!("VICTORY_THIN_WIDE")
+}
+
+/// The threads that translate whatever [`wide_on`] says (those numbered
+/// from here on only while it is on).
+static BASE_THREADS: AtomicUsize = AtomicUsize::new(MOST_THREADS);
+
+/// Whether the line of submissions is woken by a recording's end only if it
+/// stands at that recording (`VICTORY_LINE_QUIET`, on unless `0` since
+/// 2026-11-28: two in-process A/Bs in the release build, a house indoors,
+/// -1.4/-2.4 ms (n=16) and -3.0/-1.8 ms (n=9) median/mean; live in an A/B).
+/// `0`: by every recording's end, as before.
+///
+/// Why: two hundred recordings end in a frame and each had the line look
+/// at all its heads again (`line` 2.8 ms a frame), though it can go on only
+/// when the first unfinished recording of a head is done.
+fn line_quiet() -> bool {
+    crate::toggled_live!("VICTORY_LINE_QUIET")
+}
+
+/// The recordings the line stands at ([`line_quiet`]), by address: of each
+/// head it stands for, the first not translated. 0: none; `usize::MAX` in
+/// the first: any (more heads than places).
+static AWAITED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// The line stands at the recordings of `heads` (each a submission's, in
+/// order): from now on it is woken by the end of the first unfinished one of
+/// each. Whether one of those ended meanwhile, or a head has none left: the
+/// line looks again at once. Without [`line_quiet`]: false, and every end
+/// wakes it.
+pub(crate) fn line_stands_at<'a>(heads: impl Iterator<Item = &'a [Arc<Recording>]>) -> bool {
+    if !line_quiet() {
+        return false;
+    }
+    let mut firsts: Vec<&Arc<Recording>> = Vec::new();
+    let mut met = false;
+    for head in heads {
+        match head.iter().find(|r| !r.done()) {
+            Some(first) => firsts.push(first),
+            None => met = true,
+        }
+    }
+    if firsts.len() > AWAITED.len() {
+        AWAITED[0].store(usize::MAX, SeqCst);
+        return met;
+    }
+    // (From the last place down: the first is written last, so that `any`
+    // stays until all of them stand.)
+    for (i, place) in AWAITED.iter().enumerate().rev() {
+        place.store(firsts.get(i).map_or(0, |r| Arc::as_ptr(r) as usize), SeqCst);
+    }
+    // One that ended before its address stood there woke nobody.
+    met || firsts.iter().any(|r| r.done())
+}
+
+/// Whether the end of `recording` is told to the line ([`line_quiet`]).
+fn awaited(recording: &Recording) -> bool {
+    if !line_quiet() {
+        return true;
+    }
+    let at = std::ptr::from_ref(recording) as usize;
+    AWAITED[0].load(SeqCst) == usize::MAX || AWAITED.iter().any(|a| a.load(SeqCst) == at)
 }
 
 /// Of the recording that was longest in coming ([`LATE`]): its calls by
@@ -891,12 +974,14 @@ impl Recording {
         let mut inner = held(&self.inner);
         let mut kept = std::mem::take(&mut inner.kept);
         kept.append(&mut inner.later);
-        self.done.store(true, Release);
+        self.done.store(true, SeqCst);
         self.moved.notify_all();
         drop(inner);
         give_back(kept);
         STATS[2].fetch_add(1, Relaxed);
-        crate::queue::line_moved();
+        if awaited(self) {
+            crate::queue::line_moved();
+        }
     }
 }
 
@@ -986,7 +1071,13 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, MOST_THREADS);
+    let base = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, MOST_THREADS);
+    // More of them with `VICTORY_THIN_WIDE` (made if it is on or changes in
+    // an A/B; they take work only while it is on).
+    let wide = std::env::var("VICTORY_THIN_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(14usize).clamp(base, MOST_THREADS);
+    let may_widen = crate::ab::bit("VICTORY_THIN_WIDE").is_some() || wide_on();
+    let threads = if may_widen { wide } else { base };
+    BASE_THREADS.store(base, Relaxed);
     {
         let mut ready = held(&READY);
         ready.mine.resize_with(threads, VecDeque::new);
@@ -1018,7 +1109,7 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(threads, base, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -1233,6 +1324,8 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
+    BEGIN_QUERY begin_query_put = super::query_begin_now, (heap: This, kind: u32, index: u32);
+    END_QUERY end_query_put = super::query_end_now, (heap: This, kind: u32, index: u32);
     RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
@@ -1240,6 +1333,23 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+}
+
+/// `BeginQuery`: written down only if it runs on the host
+/// ([`crate::query::record_begin`]; counted for the diagnostics).
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(feature = "diagnostics")]
+    crate::cullstat::query(true, kind, 1);
+    if crate::query::record_begin(heap, kind, index) {
+        begin_query_put(this, heap, kind, index);
+    }
+}
+
+/// `EndQuery`: written down only if its begin was.
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    if crate::query::record_end(heap, kind, index) {
+        end_query_put(this, heap, kind, index);
+    }
 }
 
 const fn after(n: u64) -> u64 {
@@ -1623,11 +1733,14 @@ fn splits(stream: &[u64]) -> bool {
     // (A write behind the card stays with the half it is in, and the
     // halves run in order: it is the title's own word that the list's work
     // is done, at the end of the frame's longest list.)
-    const NOT: [u64; 4] = [
+    const NOT: [u64; 6] = [
         Plain::WAIT_VALUE as u64,
         Plain::WAIT_VALUE64 as u64,
         Plain::SYNC as u64,
         Plain::RESOLVE_QUERIES as u64,
+        // (A query begun and ended in different host lists ends nowhere.)
+        Plain::BEGIN_QUERY as u64,
+        Plain::END_QUERY as u64,
     ];
     let mut i = 0;
     while i < stream.len() {
@@ -1726,7 +1839,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1743,6 +1856,8 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, begin_query as *const ()),
+    (29, end_query as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1800,7 +1915,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

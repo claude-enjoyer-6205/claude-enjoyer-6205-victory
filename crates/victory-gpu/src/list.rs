@@ -1535,7 +1535,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            list.list.ClearRenderTargetView(rtv.handle, color, rects);
         }
     }
     #[cfg(not(windows))]
@@ -1585,7 +1585,7 @@ extern "system" fn clear_dsv(
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+                .ClearDepthStencilView(dsv.handle, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
     }
     #[cfg(not(windows))]
@@ -1634,22 +1634,62 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: with `VICTORY_REAL_OCCLUSION` an
+/// occlusion query begins on the host list ([`crate::query`]); otherwise
+/// queries are answered when resolved.
+extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::cullstat::query(true, kind, 1);
+    #[cfg(windows)]
+    if crate::query::record_begin(heap, kind, index) {
+        query_begin_now(this, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
+
+/// `EndQuery(heap, type, index)`: ends what [`query_begin`] began.
+extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if crate::query::record_end(heap, kind, index) {
+        query_end_now(this, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
+
+/// The host side of [`query_begin`], in the list's place ([`thin`] makes
+/// it when the calls before it are made).
+#[cfg(windows)]
+pub(crate) extern "system" fn query_begin_now(this: This, heap: This, kind: u32, index: u32) {
+    if let Some(list) = host_list(this) {
+        crate::query::begin(list, heap, kind, index);
+    }
+}
+
+/// The host side of [`query_end`].
+#[cfg(windows)]
+pub(crate) extern "system" fn query_end_now(this: This, heap: This, kind: u32, index: u32) {
+    if let Some(list) = host_list(this) {
+        crate::query::end(list, heap, kind, index);
+    }
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
 /// samples passed and binary occlusion (1) visible, so nothing is culled
 /// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// With `VICTORY_REAL_OCCLUSION`, occlusion queries that ran on the host
+/// are its results instead ([`crate::query::resolve`]).
+/// shortcut: other queries do not run on the host GPU; their results are
+/// plausible values, not measured ones (time spans come out as the
+/// submission's length).
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -1658,6 +1698,8 @@ extern "system" fn resolve_queries(
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::cullstat::query(false, kind, u64::from(count));
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
@@ -1674,6 +1716,19 @@ extern "system" fn resolve_queries(
     if end > size {
         return;
     }
+    #[cfg(windows)]
+    if let Some(list) = host_list(this)
+        && let Some(back) = crate::query::resolve(list, heap, kind, first, count)
+    {
+        #[cfg(feature = "diagnostics")]
+        crate::cullstat::add(crate::cullstat::K::RealResolved, u64::from(count));
+        let row = count as usize * 8;
+        // SAFETY: inside the buffer, checked above.
+        list.defer_read_back(back, unsafe { data.add(offset as usize) }, [row, 1, row]);
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = (heap, first);
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
@@ -2054,6 +2109,11 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let [[kind, ..]] = args {
+        let kind = if *kind == 105 { 2 } else { *kind };
+        crate::cullstat::indirect(kind, max, address, if count.is_null() { None } else { counter });
+    }
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -2503,8 +2563,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, query_begin as *const ()),            // 0xe0 BeginQuery
+    (29, query_end as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

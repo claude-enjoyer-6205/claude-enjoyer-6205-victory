@@ -47,22 +47,35 @@ impl Title {
 /// and from several callers.
 #[test]
 fn the_pool_calls_every_number_once() {
-    for threads in [1usize, 2, 4, 7] {
-        let pool = Pool::new("victory-land", threads);
-        std::thread::scope(|s| {
-            for _ in 0..3 {
-                s.spawn(|| {
-                    for round in 0..300usize {
-                        let count = round * 7 % 50;
-                        let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
-                        pool.each(count, &|i| {
-                            calls[i].fetch_add(1, Ordering::Relaxed);
-                        });
-                        assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
-                    }
-                });
-            }
-        });
+    // Numbers taken under the lock, without it (`VICTORY_LAND_ATOMIC`), and
+    // the two from one batch to the next.
+    for mode in 0..3usize {
+        for threads in [1usize, 2, 4, 7] {
+            let pool = Pool::new("victory-land", threads);
+            std::thread::scope(|s| {
+                for caller in 0..3usize {
+                    s.spawn(move || {
+                        for round in 0..300usize {
+                            let count = round * 7 % 50;
+                            let atomic = match mode {
+                                0 => false,
+                                1 => true,
+                                _ => (round + caller) % 2 == 0,
+                            };
+                            let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                            pool.each_as(
+                                count,
+                                &|i| {
+                                    calls[i].fetch_add(1, Ordering::Relaxed);
+                                },
+                                atomic,
+                            );
+                            assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+                        }
+                    });
+                }
+            });
+        }
     }
 }
 
@@ -70,16 +83,22 @@ fn the_pool_calls_every_number_once() {
 #[test]
 fn a_panicking_job_reaches_the_caller() {
     let pool = Pool::new("victory-land", 3);
-    for bad in 0..8usize {
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.each(8, &|i| assert_ne!(i, bad, "(expected)"));
-        }));
-        assert!(ran.is_err());
-        let n = AtomicUsize::new(0);
-        pool.each(20, &|i| {
-            n.fetch_add(i, Ordering::Relaxed);
-        });
-        assert_eq!(n.into_inner(), 190);
+    for atomic in [false, true] {
+        for bad in 0..8usize {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.each_as(8, &|i| assert_ne!(i, bad, "(expected)"), atomic);
+            }));
+            assert!(ran.is_err());
+            let n = AtomicUsize::new(0);
+            pool.each_as(
+                20,
+                &|i| {
+                    n.fetch_add(i, Ordering::Relaxed);
+                },
+                !atomic,
+            );
+            assert_eq!(n.into_inner(), 190);
+        }
     }
 }
 

@@ -68,7 +68,44 @@ pub(super) struct Placed {
     /// Title memory in place that the card copies from ([`in_place_source`]),
     /// kept until the list is reset.
     source: Option<std::sync::Arc<Shadow>>,
+    /// The destination is title memory in place ([`card_copies`]): the card
+    /// writes it there and the CPU leaves it alone.
+    card_only: bool,
 }
+
+/// Whether a title buffer copy whose destination is driver-mapped unified
+/// memory in place (`crate::um`) is done by the card at its place in the
+/// list, in title memory itself (`VICTORY_UNIFIED_CARD_COPIES=1`; off by
+/// default; one of `VICTORY_AB`'s switches in diagnostics builds, asked at
+/// every copy). From VIctory-xmem's `host/place.rs` (`card_only`).
+///
+/// Off, such a copy is done on the CPU when its list is submitted, as any
+/// copy to memory in place was: it reads its source there, and waits for the
+/// flights that may write source or destination. With the page pool the
+/// title's 23 copies a frame went into host copies at their place (22 of
+/// them read by the card out of memory in place); with unified memory their
+/// destinations are in place too and none was placed (run um2-fix,
+/// 2026-11-28: "0.0 of 0.0 KB").
+///
+/// On: the card copies, behind the flights ahead of it and in the list's
+/// order; the bytes are declared as a shader's write in place, so a step
+/// that reads them on the CPU waits for the flight. Title memory does not
+/// take the copy at submission. Not measured, and not run with the title.
+fn card_copies() -> bool {
+    if !crate::um::on() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_UNIFIED_CARD_COPIES") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFIED_CARD_COPIES").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: copies done by the card into title memory
+/// in place ([`card_copies`]), and their bytes.
+pub(super) static CARD_ONLY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl Placed {
     /// Whether its source is read on the CPU at submission (into the list's
@@ -77,11 +114,20 @@ impl Placed {
         self.from.is_some()
     }
 
+    /// Whether the card alone writes the destination ([`card_copies`]).
+    pub(super) fn card_only(&self) -> bool {
+        self.card_only
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
         if source && self.from.is_some() {
             return Waits::Yes;
+        }
+        // Nothing of it is read or written on the CPU.
+        if self.card_only {
+            return Waits::No;
         }
         match source || touches(written, self.dst, self.dst + self.len) {
             true => Waits::ForReaders,
@@ -104,7 +150,7 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free {
+        if !free || self.card_only {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
@@ -363,9 +409,15 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !crate::title_memory::backend().is_in_place(s)) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64) else {
             return false;
         };
+        // A destination in place: only as the card's own copy into
+        // driver-mapped unified memory ([`card_copies`]).
+        let card_only = crate::title_memory::backend().is_in_place(&to);
+        if card_only && !(card_copies() && crate::um::holds(dst, len) && to.offset_in(dst as u64).is_some() && to.left(dst as u64) >= len as u64) {
+            return false;
+        }
         let own = shaders_own(src, len);
         let source = if own.is_none() { in_place_source(src, len) } else { None };
         let scratch = match (&own, &source) {
@@ -378,7 +430,9 @@ impl HostList {
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
-        crate::title_memory::backend().refresh(&to, self, dst as u64, len as u64);
+        if !card_only {
+            crate::title_memory::backend().refresh(&to, self, dst as u64, len as u64);
+        }
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         unsafe { wait_for_all(host, &self.list) };
@@ -401,6 +455,21 @@ impl HostList {
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
+            (None, Some(from), _) if card_only => {
+                // Both are title memory in place, and their buffers may show
+                // the same bytes (one buffer, or two over one heap): through
+                // a buffer between.
+                let Some(between) = self.between(host, len as u64) else {
+                    return false;
+                };
+                unsafe {
+                    self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                    self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    wait_for_all(host, &self.list);
+                    self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                }
+                STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
             (None, Some(from), _) => {
                 // Title memory itself: what the flights ahead wrote there is
                 // in it when this runs. (Never the destination's buffer: that
@@ -417,7 +486,12 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         crate::title_memory::backend().gpu_writes(&to, self, dst as u64, len as u64);
-        destination_noted(dst, len);
+        if card_only {
+            CARD_ONLY[0].fetch_add(1, Ordering::Relaxed);
+            CARD_ONLY[1].fetch_add(len as u64, Ordering::Relaxed);
+        } else {
+            destination_noted(dst, len);
+        }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,
@@ -426,8 +500,12 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
             source,
+            card_only,
         }));
-        deferred.title_written();
+        // (The card writes it: title memory is not written at submission.)
+        if !card_only {
+            deferred.title_written();
+        }
         self.changed_something();
         true
     }

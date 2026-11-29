@@ -699,12 +699,96 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     (place(reader)? >= cut).then_some(cut)
 }
 
+/// Whether pages found readable are remembered from one submission to the
+/// next ([`LASTING`]) until the runtime says title memory there is
+/// remapped, unmapped or freed ([`title_memory_gone`]), instead of within
+/// one submission (`VICTORY_CARD_MAPPED_CACHE=1`; off by default;
+/// `VICTORY_AB` turns it on and off while the title runs).
+///
+/// After crossducking/RAZDA4A-XEN dev 98beb49 and 3609aa7 (card_steps.rs
+/// `MappedCache`, watch.rs hooks), without their `VirtualQuery` of whole
+/// regions (2 ms a call in the title's big pools, `Host::flush_all`'s
+/// notes): a page is still found readable by reading it through the
+/// kernel, once. What it leans on: title memory goes away only through the
+/// runtime, which tells of it. A page the title made inaccessible by a
+/// change of protection alone would still be taken as readable. Not
+/// measured here.
+fn mapped_cache() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_MAPPED_CACHE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_MAPPED_CACHE"))
+}
+
+/// Pages found readable, from submission to submission ([`mapped_cache`]):
+/// held by [`Host::take_steps`] for the whole of its call.
+static LASTING: Mutex<HashMap<usize, ()>> = Mutex::new(HashMap::with_hasher(std::hash::BuildHasherDefault::new()));
+/// Whether [`LASTING`] was ever used: until then nothing is noted.
+static LASTING_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Ranges of title memory the runtime said went (`(0, usize::MAX)`: all),
+/// not yet taken out of [`LASTING`]; and whether there are any. A lock of
+/// their own, never held with another: the runtime tells under its own
+/// locks, which a submission holding [`LASTING`] may be waiting for.
+static GONE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static ANY_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The most pages kept, and gone ranges noted, before all are forgotten.
+const LASTING_MOST: usize = 1 << 16;
+const GONE_MOST: usize = 1024;
+
+/// The runtime remaps, unmaps or frees title memory `[at, at + len)` (with
+/// no length: the whole allocation at `at`): pages found readable there
+/// are found again ([`mapped_cache`]).
+pub(crate) fn title_memory_gone(at: usize, len: usize) {
+    if !LASTING_USED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+    if len == 0 || gone.len() >= GONE_MOST {
+        // (The allocation's end is not asked for: that is a query of the
+        // kernel.)
+        gone.clear();
+        gone.push((0, usize::MAX));
+    } else if gone.first() != Some(&(0, usize::MAX)) {
+        gone.push((at, at.saturating_add(len)));
+    }
+    ANY_GONE.store(true, Ordering::Release);
+}
+
+/// Takes what went ([`title_memory_gone`]) out of `known`.
+fn forget_gone(known: &mut HashMap<usize, ()>) {
+    if !ANY_GONE.swap(false, Ordering::Acquire) {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let gone = std::mem::take(&mut *GONE.lock().unwrap_or_else(|e| e.into_inner()));
+    for (from, to) in gone {
+        let pages = from / PAGE..to.div_ceil(PAGE);
+        if pages.len() <= known.len() {
+            for page in pages {
+                known.remove(&page);
+            }
+        } else {
+            known.retain(|page, _| !pages.contains(page));
+        }
+    }
+}
+
 /// Whether every page of `[from, to)` can be read (through the kernel:
 /// asking Windows walks the page tables, milliseconds in the title's heap).
-/// `known`: pages that could be, of the same submission: its fills' places
-/// lie eight to a page, and each was read whole to find out.
-fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
+/// `known`: pages that could be, of the same submission (its fills' places
+/// lie eight to a page, and each was read whole to find out), or with
+/// `lasting` of every submission since the runtime last said they went
+/// ([`mapped_cache`]).
+fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>, lasting: bool) -> bool {
     const PAGE: usize = 4096;
+    if lasting {
+        forget_gone(known);
+        if known.len() >= LASTING_MOST {
+            known.clear();
+        }
+    }
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
         known.contains_key(&page) || {
             let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
@@ -1206,7 +1290,18 @@ impl Host {
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
-        let mut room = HashMap::default();
+        // Pages found readable: of this submission, or of every one
+        // ([`mapped_cache`]).
+        let lasting = mapped_cache();
+        let mut own = HashMap::default();
+        let mut kept = lasting.then(|| {
+            LASTING_USED.store(true, Ordering::Relaxed);
+            LASTING.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        let room = match kept.as_mut() {
+            Some(kept) => &mut **kept,
+            None => &mut own,
+        };
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1233,7 +1328,7 @@ impl Host {
                     if !join && end + len as u64 > BETWEEN {
                         return Err("too much at once");
                     }
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(src, src + len, room, lasting) {
                         return Err("not all of what it reads is mapped");
                     }
                     let at = if join {
@@ -1253,7 +1348,7 @@ impl Host {
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
-                    if !mapped(dst, dst + len, &mut room) {
+                    if !mapped(dst, dst + len, room, lasting) {
                         return Err("not all of what it writes is mapped");
                     }
                     // What the steps behind it read of it is in that host
@@ -1281,6 +1376,7 @@ impl Host {
                 to,
             });
         }
+        drop(kept);
         // Joined ([`join`]): the places laid out, those of one host copy and
         // level near one another in one run each.
         let mut joined: Vec<(u32, Arc<Shadow>, usize, usize, u64)> = Vec::new();
@@ -1511,6 +1607,24 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page remembered as readable is read again once the runtime says
+    /// title memory there went ([`mapped_cache`]); one that is readable is
+    /// remembered.
+    #[test]
+    fn pages_that_went_are_found_again() {
+        LASTING_USED.store(true, Ordering::Relaxed);
+        // Page 1 (0x1000) is never mapped: remembered wrongly, it would pass.
+        let mut known: HashMap<usize, ()> = HashMap::default();
+        known.insert(1, ());
+        title_memory_gone(0x1000, 1);
+        assert!(!mapped(0x1000, 0x1001, &mut known, true));
+        assert!(!known.contains_key(&1));
+        let here = [7u8; 64];
+        let at = here.as_ptr() as usize;
+        assert!(mapped(at, at + here.len(), &mut known, true));
+        assert!(known.contains_key(&(at / 4096)));
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

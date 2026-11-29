@@ -155,19 +155,47 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges(BTreeMap<u64, u64>, Option<(u64, u64)>);
+
+/// `VICTORY_TEXTURE_FIRST_FIT=1` (off; one of `VICTORY_AB`'s in diagnostics
+/// builds): a block that had no room for a length at some alignment is not
+/// walked again for a longer one until a piece comes back to it (the second
+/// field of [`Ranges`]). The places given are the same. From
+/// lobomfz/VIctory-xmem ca97da2 (not on in its run.sh; no number given). The
+/// bound is kept up whether the switch is on or not, so it may change while
+/// the title runs.
+fn fast_lookup() -> bool {
+    crate::opted!("VICTORY_TEXTURE_FIRST_FIT")
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), None)
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let find = |(&start, &size): (&u64, &u64)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        };
+        let found = if fast_lookup() {
+            // After a miss, max is an upper bound for this alignment and
+            // every multiple. A take only shrinks holes; give() can grow
+            // exactly one hole. First-fit order and addresses do not change.
+            if self.1.is_some_and(|(a,max)| align.is_multiple_of(a) && len > max) { return None; }
+            let mut max = 0;
+            let hit = self.0.iter().find_map(|entry| {
+                let (&start,&size) = entry;
+                let at = start.next_multiple_of(align);
+                let usable = (start+size).saturating_sub(at);
+                max = max.max(usable);
+                (len <= usable).then_some((start,size,at))
+            });
+            if hit.is_none() { self.1 = Some((align,max)); }
+            hit
+        } else { self.0.iter().find_map(find) };
+        let (start, size, at) = found?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -187,6 +215,9 @@ impl Ranges {
         }
         if let Some(size) = self.0.remove(&(start + len)) {
             len += size;
+        }
+        if let Some((align,max)) = &mut self.1 {
+            *max = (*max).max((start + len).saturating_sub(start.next_multiple_of(*align)));
         }
         self.0.insert(start, len);
     }
@@ -718,6 +749,37 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, of: Option<Buffers>) {
     }
 }
 
+/// What the host says a texture of this description takes. With
+/// `VICTORY_TEXTURE_ALLOCATION_INFO` (on unless `0` since 2026-11-28: in-process A/B on
+/// the Strix Halo APU under vkd3d-proton -2.0 ms a frame median, -1.9 mean, n=15; one of `VICTORY_AB`'s in
+/// diagnostics builds) asked once per description and device and kept (at
+/// most 8,192 of them): every host texture made asks, once or twice, and
+/// [`crate::resource`] once more for its bytes. From lobomfz/VIctory-xmem
+/// ca97da2 (not on in its run.sh; no number given).
+pub(crate) fn allocation_info(device: &ID3D12Device, desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    // SAFETY: a plain query.
+    let ask = || unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    if !crate::toggled!("VICTORY_TEXTURE_ALLOCATION_INFO") {
+        return ask();
+    }
+    type Cache = std::collections::HashMap<[u64; 8], D3D12_RESOURCE_ALLOCATION_INFO>;
+    static CACHE: std::sync::LazyLock<std::sync::RwLock<Cache>> = std::sync::LazyLock::new(Default::default);
+    let key = [
+        device.as_raw() as u64, desc.Alignment, desc.Width,
+        u64::from(desc.Height) | u64::from(desc.DepthOrArraySize) << 32 | u64::from(desc.MipLevels) << 48,
+        u64::from(desc.Dimension.0 as u32) | u64::from(desc.Format.0 as u32) << 32,
+        u64::from(desc.SampleDesc.Count) | u64::from(desc.SampleDesc.Quality) << 32,
+        u64::from(desc.Layout.0 as u32), u64::from(desc.Flags.0 as u32),
+    ];
+    if let Some(info) = CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&key) { return *info; }
+    let info = ask();
+    if info.SizeInBytes != u64::MAX {
+        let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < 8192 { cache.insert(key, info); }
+    }
+    info
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -738,10 +800,10 @@ pub(crate) unsafe fn texture(
     let mut d = unsafe { *desc };
     d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    let mut info = allocation_info(device, d);
     if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
         d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        info = allocation_info(device, d);
     }
     if info.SizeInBytes == u64::MAX {
         return None;

@@ -7,8 +7,8 @@ AMD APU with unified memory and Mesa's RADV driver. Other cards and drivers
 should work but are untested here.
 
 `tools/linux/play.sh` does everything below. It is short; read it. The
-script was written fresh for this release and has had little testing itself:
-the steps are the ones a working setup uses.
+script has had little testing itself: the steps are the ones a working
+setup uses.
 
 ## What you need
 
@@ -33,9 +33,23 @@ the steps are the ones a working setup uses.
 mkdir -p ~/.config/victory
 echo 'game = /path/to/your/dump' > ~/.config/victory/play.conf
 
+tools/linux/build-radv-unified.sh   # optional, AMD APUs, once: the patched RADV (below)
+
 tools/linux/play.sh --warm    # once per build: translates the shaders, minutes
 tools/linux/play.sh           # play
+tools/linux/play.sh --rebuild # build victory.exe first, then play
 ```
+
+The script builds `victory.exe` when there is none, when you pass
+`--rebuild`, and when the tree's last commit is newer than the program (so
+a `git pull` is not run with the old build). It builds with `cargo xwin`
+if that is installed where the script runs, else inside the distrobox
+`victory-build` of [building.md](building.md) (`VICTORY_BUILD_BOX` names
+another; `VICTORY_BUILD_CMD` is a command of your own). Set
+`XWIN_ACCEPT_LICENSE=1` in your environment once you have read that
+licence. `VICTORY_NO_REBUILD=1` never rebuilds, and
+`VICTORY_BUILD_PROFILE=release-lto` (or `diag`) builds and runs another
+profile. Warm the shaders again after every build.
 
 Logs are in `~/.local/share/victory/logs/`: `victory.log` is the runtime's,
 `proton.log` is Proton's. Settings are in
@@ -86,9 +100,23 @@ yourself ([switches.md](switches.md) lists every switch):
 | `VICTORY_THIN=1 VICTORY_JOIN_PARTS=8 VICTORY_CARD_STEPS=2` | the title's list calls translated by threads of the runtime |
 | `VICTORY_TEXTURE_NO_WAIT=1`, `VICTORY_PIPELINE_WAIT_MS=2000` | shorter hitches while the world streams in |
 | `VICTORY_WIDE_REFRESH=1 VICTORY_WIDE_BACK=1` | copies and compares on several threads |
-| `VICTORY_UMA=2 VICTORY_LATE_WAIT=3` | unified memory, only with the shim below |
+| `VICTORY_FILL_TITLE=1`, `VICTORY_PORT_GUARD=1 VICTORY_PORT_JOURNAL=1 VICTORY_PORT_DESCRIPTORS=1`, `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_INPLACE_LEAD=off` | waits for the card done without; the renderer ports |
+| `VK_DRIVER_FILES=<patched RADV>`, `VICTORY_UNIFIED=1 VICTORY_UMA=0`, `VICTORY_WINDOWS_BAR_MB=6144` | driver-mapped unified memory, only with the patched driver below; these three are exported outright |
+| `VICTORY_UMA=2 VICTORY_LATE_WAIT=3 VICTORY_CARD_BUFFERS=1 VICTORY_WINDOWS_BAR_MB=6144` | unified memory through the shim, only with the shim below and without the patched driver |
 
-What each one measured is in [performance.md](performance.md).
+What each one measured is in [performance.md](performance.md). The defaults
+new in v2.0 (`VICTORY_INDIRECT_BATCH=2`, `VICTORY_TEXTURE_ALLOCATION_INFO`,
+`VICTORY_MEMCMP_SSE2` under Wine, `VICTORY_CCD=near`,
+`VICTORY_LEGACY_MUL_PLAIN`) are the runtime's own and need no launcher.
+Opt-ins you export yourself: `VICTORY_ALLOC=mimalloc`,
+`VICTORY_DSTORAGE_CACHE_MB=1536`.
+
+**The settings file.** The script reads three lines of `settings.cfg`
+itself, because they are decided before the runtime starts:
+`unified_memory` (off unless `on`: neither kind below without it), `skip_intro` (on: the intro
+films are skipped with `-skipToIIS` and the first screen's A is pressed;
+`VICTORY_SKIP_INTRO=0` for one run) and `upscale_mode` (`quality` runs the
+title as a Series X; `VICTORY_CONSOLE` picks one outright).
 
 **A memory cap.** The run goes into a systemd scope with `MemoryMax` a few
 GB under the machine's RAM. A run that leaks is then ended by the kernel
@@ -97,10 +125,41 @@ instead of freezing the desktop. `VICTORY_MEM_CAP_GB=0` turns it off.
 ## Unified memory (AMD APUs)
 
 On an APU the card has no memory of its own, so it can read the title's
-memory where it lies instead of working on copies. Under Wine this needs a
-small preloaded library, because Mesa asks the kernel for that memory in a
-way the kernel refuses for Wine's file-backed sections. The top of
-`tools/uma-shim/uma_shim.c` explains it.
+memory where it lies instead of working on copies. There are two ways, and
+the script picks the first that is there.
+
+### With a patched RADV (the faster one)
+
+Title graphics memory is the driver's own, shown to the title at the
+addresses it asks for. It needs RADV built with a patch
+([unified-memory.md](unified-memory.md) has the whole story, the checks and
+the risks):
+
+```sh
+tools/linux/build-radv-unified.sh     # into ~/.local/share/victory/radv-unified
+```
+
+The system's Mesa is not touched. When that build is there, the script
+exports `VK_DRIVER_FILES` (its ICD file), `VICTORY_UNIFIED=1` and
+`VICTORY_UMA=0`, and the shim below is not loaded. It measured 39.5/39.0 ms
+a frame against 44.3/43.1 ms for the shim path at the test scene. The log
+says `unified memory: title graphics memory is the card driver's own` when
+it is on.
+
+- `VICTORY_XMEM=0` keeps the script from using the build;
+  `VICTORY_RADV_ICD=<file>` names an ICD file somewhere else. A
+  `VK_DRIVER_FILES` of your own is left alone, and nothing is exported.
+- The script refuses it, with a line saying so, when you set `VICTORY_UMA`
+  to 1 or more or `VICTORY_PORT_CONSTANTS=1`: under the patched driver
+  those views of title memory are read-only mirrors, and a shader's write
+  there loses the device.
+
+### With the shim
+
+Without the patched driver, the page pool can still be read in place. Under
+Wine this needs a small preloaded library, because Mesa asks the kernel for
+that memory in a way the kernel refuses for Wine's file-backed sections.
+The top of `tools/uma-shim/uma_shim.c` explains it.
 
 ```sh
 cc -O2 -shared -fPIC -o ~/.local/share/victory/libvictory_uma_shim.so tools/uma-shim/uma_shim.c
@@ -108,9 +167,9 @@ cc -O2 -shared -fPIC -o ~/.local/share/victory/libvictory_uma_shim.so tools/uma-
 
 The shim uses the kernel's `udmabuf` device: `/dev/udmabuf` must exist and
 be open to your user (on many distributions it belongs to the `kvm` group or
-needs a udev rule). When the library is there, the script sets
-`VICTORY_UMA=2` and preloads it with `LD_PRELOAD`. Without it the script
-sets `VICTORY_UMA=0`: memory is copied, which works everywhere and is the
+needs a udev rule). When the library is there and the patched driver is
+not, the script sets `VICTORY_UMA=2` and preloads it with `LD_PRELOAD`.
+Without either the script sets `VICTORY_UMA=0`: memory is copied, which works everywhere and is the
 right choice on a discrete card. `VICTORY_UMA_SHIM=off` turns a loaded shim
 off.
 

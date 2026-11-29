@@ -73,6 +73,16 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 
+# The release build as one unit, optimised whole across crates (`cargo build
+# --profile release-lto -p victory`; dfmbrollins's Linux fork 2216203, there
+# the release profile itself: 43.4 against ~45 ms a frame on an NVIDIA card).
+# A profile of its own, in its own folder: the plain release build is what
+# the measurements so far were made with.
+[profile.release-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

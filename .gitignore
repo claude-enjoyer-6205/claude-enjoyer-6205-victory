@@ -86,3 +86,5 @@ Thumbs.db
 
 # Driver caches written to the working directory
 vkd3d-proton.cache*
+# Other build folders (CARGO_TARGET_DIR=target-<name>)
+/target-*/

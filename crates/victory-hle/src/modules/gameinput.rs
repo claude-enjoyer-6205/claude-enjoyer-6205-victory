@@ -577,6 +577,68 @@ pub mod engage {
     }
 }
 
+/// `VICTORY_BENCH_STILL=1`: keeps the title's idle camera from starting in
+/// benchmarks nobody touches the pad in. Left idle, the title cycles its
+/// cinematic camera through angles (about a 60 s loop), and draws per frame
+/// swing 5k-13k with it. Every [`still::EVERY`] the pad gets a short
+/// right-stick nudge, right then left for the same time, so the idle timer
+/// resets and the view comes back where it was. Merged with real input, so
+/// a pad or the keyboard still works. `VICTORY_BENCH_STILL_AMP` sets the
+/// deflection (default 0.3, 0-1).
+mod still {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use super::PadState;
+
+    pub(super) const EVERY: Duration = Duration::from_secs(5);
+    /// How long each half of a nudge lasts: two or three title frames.
+    const HALF: Duration = Duration::from_millis(50);
+
+    struct Still {
+        start: Instant,
+        amp: f32,
+    }
+
+    fn get() -> Option<&'static Still> {
+        static ON: OnceLock<Option<Still>> = OnceLock::new();
+        ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_BENCH_STILL").is_ok_and(|v| super::parse_env_flag(&v));
+            on.then(|| {
+                let amp = std::env::var("VICTORY_BENCH_STILL_AMP")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|a| (0.0..=1.0).contains(a))
+                    .unwrap_or(0.3);
+                tracing::info!(amp, every_s = EVERY.as_secs(), "bench still: idle camera kept off");
+                Still {
+                    start: Instant::now(),
+                    amp,
+                }
+            })
+        })
+        .as_ref()
+    }
+
+    /// The nudge due now (a still pad between nudges), or `None` when off.
+    pub(super) fn pad() -> Option<PadState> {
+        let s = get()?;
+        let t = s.start.elapsed().as_micros() % EVERY.as_micros();
+        let half = HALF.as_micros();
+        let right_x = if t < half {
+            s.amp
+        } else if t < 2 * half {
+            -s.amp
+        } else {
+            0.0
+        };
+        Some(PadState {
+            right_x,
+            ..PadState::default()
+        })
+    }
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     fallback_for(keys, pc_kbm())
 }
@@ -996,7 +1058,11 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         let mut pads = pads;
         // the keyboard's stand-in pad, and the mouse's part of it
-        let stand_in = merged(fallback(&keys), mouse);
+        let mut stand_in = merged(fallback(&keys), mouse);
+        // the bench nudge (`still`), under whatever a person does
+        if let Some(nudge) = still::pad() {
+            stand_in = merged(stand_in, nudge);
+        }
         if one_pad {
             let mut pad = pads.into_iter().flatten().fold(stand_in, merged);
             // the auto-engage (`engage`): A for the title's "press A" screen, and buttons
@@ -1011,7 +1077,12 @@ impl State {
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
-        let mut stand_in = stand_in;
+        // without the stand-in, the nudge goes to the first host pad
+        if let Some(nudge) = still::pad()
+            && let Some(p) = pads.iter_mut().flatten().next()
+        {
+            *p = merged(*p, nudge);
+        }
         // the auto-engage (`engage`): A for the title's "press A" screen, on the first pad or
         // the keyboard's stand-in
         let real = pads.iter().flatten().fold(stand_in.buttons, |all, p| all | p.buttons);
