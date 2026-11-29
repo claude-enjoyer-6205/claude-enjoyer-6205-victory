@@ -157,6 +157,7 @@ fn poke() {
 
 pub(crate) fn log(frames: f64) {
     tracing::info!("cullstat title globals: {}", peek());
+    crate::titleaudit::log();
     poke();
     let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames.max(1.0)).collect();
     let g = |k: K| c[k as usize];

@@ -5,6 +5,12 @@ to compare. Fixes are on by default unless noted. Measured on an AMD Strix Halo 
 (Radeon 8060S) under Linux with GE-Proton, vkd3d-proton and RADV; they are not specific
 to that hardware unless said.
 
+## After v2
+
+- **FSR 3.1 as an upscaler choice.** `upscaler = fsr3.1` (F9 Display > Upscaler, live) asks
+  AMD's library for FSR 3.1 instead of FSR 4: about 1 ms of the card's time less a frame,
+  a little softer. `fsr4` stays the default.
+
 ## v2
 
 ### Lighting and sky

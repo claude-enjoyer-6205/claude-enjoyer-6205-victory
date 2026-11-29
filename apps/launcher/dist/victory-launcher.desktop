@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Victory Launcher
+GenericName=Victory Launcher by Claude Enjoyer
+Comment=Picks the best settings for this machine and starts the Victory runtime
+Exec=victory-launcher
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=victory;launcher;proton;steam deck;
+StartupWMClass=victory-launcher

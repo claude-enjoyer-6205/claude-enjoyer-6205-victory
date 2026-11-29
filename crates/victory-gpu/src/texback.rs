@@ -250,7 +250,8 @@ pub(crate) fn land(back: &Back) {
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        let [flights, passed_over] = crate::host::texbacks();
+        tracing::info!(copied, bytes = size, flights, passed_over, "texture readback landed (flights: asked by flights; passed over: a later list of the flight copied the range, VICTORY_TEXBACK_ONCE)");
     }
 }
 

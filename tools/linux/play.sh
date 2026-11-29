@@ -278,13 +278,32 @@ CAP_GB="${VICTORY_MEM_CAP_GB:-$((TOTAL_GB > 12 ? TOTAL_GB - 6 : TOTAL_GB))}"
 # The runtime's log goes to a file through cmd.exe's redirection: Proton's
 # own output would bury it otherwise. No path here may hold a space.
 RUN=(umu-run "$CMD" /c "$(to_win "$EXE") $ARGS > $(to_win "$OUT") 2>&1")
-echo "==> running (log: $OUT)"
-if [[ "$CAP_GB" != 0 ]] && command -v systemd-run >/dev/null; then
-    SCOPE="victory-$$"
-    trap 'systemctl --user stop "$SCOPE.scope" 2>/dev/null || true' EXIT INT TERM HUP
-    systemd-run --user --scope --unit="$SCOPE" --quiet -p MemoryMax="${CAP_GB}G" -- \
+# auto_restart (settings.cfg): the runtime ends itself to apply restart
+# settings and leaves restart.request in its data folder; it is then started
+# again with the same environment, at most 5 times in 2 minutes.
+RESTART_MARK="$SHARE/data/restart.request"
+rm -f "$RESTART_MARK"
+RESTARTS=(); RUN_NO=0
+while :; do
+    RUN_NO=$((RUN_NO + 1))
+    echo "==> running (log: $OUT)"
+    if [[ "$CAP_GB" != 0 ]] && command -v systemd-run >/dev/null; then
+        SCOPE="victory-$$-$RUN_NO"
+        trap 'systemctl --user stop "$SCOPE.scope" 2>/dev/null || true' EXIT INT TERM HUP
+        systemd-run --user --scope --unit="$SCOPE" --quiet -p MemoryMax="${CAP_GB}G" -- \
+            "${RUN[@]}" > "$SHARE/logs/proton.log" 2>&1 || true
+    else
         "${RUN[@]}" > "$SHARE/logs/proton.log" 2>&1 || true
-else
-    "${RUN[@]}" > "$SHARE/logs/proton.log" 2>&1 || true
-fi
-echo "==> exited (log: $OUT)"
+    fi
+    echo "==> exited (log: $OUT)"
+    [[ "$WARM" == 0 && -f "$RESTART_MARK" ]] || break
+    rm -f "$RESTART_MARK"
+    NOW="$(date +%s)"; RECENT=()
+    for t in "${RESTARTS[@]}"; do (( NOW - t < 120 )) && RECENT+=("$t"); done
+    RESTARTS=("${RECENT[@]}" "$NOW")
+    if (( ${#RESTARTS[@]} > 5 )); then
+        echo "!! asked to restart more than 5 times in 2 minutes; not again" >&2
+        break
+    fi
+    echo "==> restarting to apply the changed settings (auto_restart)"
+done

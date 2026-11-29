@@ -1961,7 +1961,7 @@ pub(crate) fn batch_buffers() -> [u64; 3] {
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -5386,10 +5386,12 @@ mod frame_times;
 mod panel;
 pub(crate) mod passes;
 mod place;
+pub(crate) mod rec;
 mod submits;
 mod send;
 pub(crate) mod signals;
 pub(crate) mod slow;
+pub(crate) mod pacing;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -5549,10 +5551,69 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    read_backs_with(list, true);
+}
+
+/// Whether a flight that lands lands each texture read-back's range once,
+/// from the last of its lists that copied it (`VICTORY_TEXBACK_ONCE=1`; off
+/// unless asked for, `VICTORY_AB` turns it on and off in every build). Idea
+/// from eikkapine/victory-amd (RAZDA4A-XEN dev).
+fn texback_once() -> bool {
+    crate::opted_live!("VICTORY_TEXBACK_ONCE")
+}
+
+/// Texture read-backs landed by flights, and passed over as a later list of
+/// the same flight copied the same range ([`texback_once`]).
+static TEXBACKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`read_backs`] of a flight's lists, in their order. With
+/// [`texback_once`], of the texture read-backs into the same title range
+/// only the last one lands: the ones before it would be written over at
+/// once. The ones that land keep their order, and land before the buffer
+/// read-backs of every list.
+fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
+    if !texback_once() {
+        for list in lists {
+            read_backs(list);
+        }
+        return;
+    }
+    let lists: Vec<&HostList> = lists.collect();
+    {
+        // (Let go before the buffer read-backs take them again.)
+        let deferred: Vec<_> = lists.iter().map(|l| l.deferred()).collect();
+        let backs: Vec<&crate::texback::Back> = deferred.iter().flat_map(|d| d.texture_backs.iter()).collect();
+        let mut last: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::with_capacity(backs.len());
+        for (i, back) in backs.iter().enumerate() {
+            last.insert(back.range(), i);
+        }
+        for (i, back) in backs.iter().enumerate() {
+            if last.get(&back.range()) == Some(&i) {
+                crate::texback::land(back);
+            }
+        }
+        TEXBACKS[0].fetch_add(last.len() as u64, Ordering::Relaxed);
+        TEXBACKS[1].fetch_add((backs.len() - last.len()) as u64, Ordering::Relaxed);
+    }
+    for list in lists {
+        read_backs_with(list, false);
+    }
+}
+
+/// [`TEXBACKS`] for the log: landed, passed over (since the start).
+pub(crate) fn texbacks() -> [u64; 2] {
+    std::array::from_fn(|i| TEXBACKS[i].load(Ordering::Relaxed))
+}
+
+/// [`read_backs`]; `textures`: the texture read-backs too.
+fn read_backs_with(list: &HostList, textures: bool) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    if textures {
+        TEXBACKS[0].fetch_add(list.deferred().texture_backs.len() as u64, Ordering::Relaxed);
+        for back in &list.deferred().texture_backs {
+            crate::texback::land(back);
+        }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -5823,7 +5884,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
-                list,
+                list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6715,9 +6776,7 @@ impl Host {
                 Late::Run(mut flight) => {
                     last = flight.number;
                     fence = fence.max(flight.fence);
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
-                    }
+                    read_backs_of(flight.order.iter().map(|&i| flight.lists[i].host()));
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -7188,9 +7247,7 @@ impl Host {
                     Late::Run(mut flight) => {
                         last = flight.number;
                         fence = fence.max(flight.fence);
-                        for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
-                        }
+                        read_backs_of(flight.order.iter().map(|&i| flight.lists[i].host()));
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
@@ -11889,6 +11946,7 @@ impl Report {
         slow::blocked_line(frames);
         slow::phases_line(frames);
         crate::frame::even_line(frames);
+        crate::host::pacing::line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
         signals::log(frames);

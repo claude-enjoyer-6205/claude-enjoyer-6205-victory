@@ -517,6 +517,10 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Nothing that may write buffers was recorded since the title's last
+    /// barrier group (a wait for every earlier shader write): a batch's
+    /// clamp opened now needs no such wait of its own ([`clamp_fenced`]).
+    fenced: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -5709,10 +5713,21 @@ impl State {
     }
 }
 
+/// Whether a batch's clamp opened with nothing that may write buffers
+/// recorded since the title's last barrier group leaves out its own wait for
+/// every earlier shader write (the title's was just made); the move of its
+/// scratch buffer stays (`VICTORY_CLAMP_FENCED=1`; off unless asked for,
+/// `VICTORY_AB` turns it on and off in every build). Idea from
+/// eikkapine/victory-amd (RAZDA4A-XEN dev).
+fn clamp_fenced() -> bool {
+    crate::opted_live!("VICTORY_CLAMP_FENCED")
+}
+
 impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.fenced = false;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5724,6 +5739,7 @@ impl State {
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            self.fenced = false;
         }
     }
 
@@ -5731,6 +5747,14 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.fenced = false;
+    }
+
+    /// The title waited for every earlier shader write (its barrier group,
+    /// made a wait on every UAV write).
+    pub(crate) fn fence(&mut self) {
+        self.synced();
+        self.fenced = true;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -5755,6 +5779,7 @@ impl State {
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
             self.batch = None;
+            self.fenced = false;
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
@@ -5767,7 +5792,7 @@ impl State {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), !(self.fenced && clamp_fenced()))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;

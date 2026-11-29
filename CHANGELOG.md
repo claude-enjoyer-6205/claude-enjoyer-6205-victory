@@ -1,5 +1,142 @@
 # Changelog
 
+## v3.0
+
+### From eikkapine/victory-amd (RAZDA4A-XEN dev), written anew
+
+- **Beaches are no longer black** (`VICTORY_MESH_ONE_DIM`, on): mesh records
+  of one dimension, (n, 0, 0), run as (n, 1, 1) in the indirect clamps instead
+  of drawing nothing.
+- Opt-in, no gain measured here (one combined in-process A/B: all on +0.8 ms,
+  noise): `VICTORY_MAP_SAME`, `VICTORY_CLAMP_FENCED`, `VICTORY_TEXBACK_ONCE`,
+  `VICTORY_JOIN_BARRIERS`.
+
+Settings that reach the game, steadier frames, mouse and keyboard, a
+launcher with a window, and sound that no longer cuts out on small CPUs.
+Measured on an AMD Strix Halo APU under Linux and Proton, still camera
+(`VICTORY_BENCH_STILL=1`), release builds. The shader cache's key did not
+change: shaders warmed for v2.0 are still good.
+
+### Performance
+
+- **Presets retuned, and `ultra_perf` added** (menu: Presets,
+  `preset = ...`, live). Three restart runs of each at one fixed scene:
+  balanced 40.5 ms a frame (5,400 draws), **performance 36.5 ms (−4 ms,
+  4,500 draws)** with `level_of_detail` 0.40, **ultra_perf about 36 ms
+  (−4.5 ms, 4,400 draws)** with `level_of_detail` 0.15 and the cheapest
+  value of every game setting. performance at 0.50 gave nothing measurable;
+  0.15 against 0.30 a further −0.5 to −0.9 ms (in-process A/B). The
+  presets' values are in [docs/settings.md](docs/settings.md#presets).
+- **Level of detail** (Performance > Level of detail, `VICTORY_LOD_LEVEL`,
+  live) now goes down to 0.10 (was 0.3) and is what the presets set. It is
+  what the frame time follows here: −3.5 to −4 ms at 0.3 against 1.0, with
+  only the far field simpler. `game_lod_scale` is gone (it never reached
+  the game; `level_of_detail` is the game's lodScale).
+
+### Picture and frame pacing
+
+- **Frame pacing** (`VICTORY_LINE_PACE`, on; `=0` off, live): a present
+  that comes sooner than 0.9 of the recent mean (`VICTORY_LINE_PACE_PART`)
+  is held until then, so frames no longer alternate short and long. Two
+  in-process A/Bs: the change from one frame to the next 29 and 31 ms →
+  6.3 and 6.0 ms, lag-1 autocorrelation −0.87/−0.89 → −0.39/−0.33, 10th to
+  90th percentile 17.7–62.6 ms → 36.1–47.2 ms; the mean no worse (40.3 and
+  38.7 → 40.4 and 37.8 ms). `VICTORY_PACING_LOG=1` writes a line per frame
+  with where its time went.
+- **FSR 3.1 as an upscaler** (Display > Upscaler, `upscaler = fsr3.1`,
+  live): AMD's library asked for its FSR 3.1 upscaler instead of FSR 4.
+  The upscaling pass took 0.74 ms of the card's time a frame against 2.0 to
+  2.2 ms with FSR 4 (4.1.2), a little softer; frame 36.1/34.8 ms against
+  37.6/36.9. `fsr4` stays the default. Frame generation works with either.
+  `VICTORY_FSR_VERSION` picks the version `fsr4` runs by name (`3.1`,
+  `2.3`).
+- **Low-texture choices** for small machines: `game_texture_lod` 0.25 and
+  `game_mip_bias` 2.0 and 3.0 (less texture memory). Not timed: no frame
+  time change was seen from texture settings at the test scene.
+
+### Features
+
+- **Game graphics settings now reach the game.** On this dump the title's
+  settings.xml reaches none of its graphics fields; the runtime now writes
+  them in the title's memory as it runs, after checking each holds what the
+  title makes of its own value (GTA VI Series X 1.0.2.1). 15 are live
+  (texture LOD, mip bias, motion blur and its strength, screen-space,
+  particle, local and grass shadows, tree tessellation, sharpening, VRS,
+  volumetric light and its steps, trees, RT quality), sun shadows takes a
+  restart, and 12 that the title never reads were removed from the menu and
+  the presets (LOD scale, grass LOD, decoration shift, small-object cull,
+  anisotropic filtering, water reflection size, occlusion samples, FSR
+  sharpening, long shadows, reflections, water reflections, render scale).
+  No frame-time change from any but level of detail at the test scene.
+- **Mouse and keyboard** (Controls > `mouse_keyboard`, `VICTORY_MNK`, off by
+  default, live): keys and mouse drive the pad, merged with any controller,
+  the mouse captured while the game has focus and freed by the settings
+  menu; F2 / `~` toggle it. Bindings in a file (`mouse_bindings`, written
+  with the defaults on first use, read again when it changes;
+  [docs/controls.md](docs/controls.md)). Ported from the vibr fork,
+  ItsMK1/VIctory-MnK-patches and trustno1-coder/VIctory-NVIDIA
+  ([CREDITS.md](CREDITS.md)).
+- **auto_restart** (Start > `auto_restart`, off by default): closing the
+  menu with a restart-only setting changed restarts the game with it
+  (progress since the last autosave is lost). `Play-VIctory.cmd`,
+  `scripts/play.ps1`, `tools/linux/play.sh` and the VIctory Launcher start
+  it again, at most five times in two minutes.
+- **The VIctory Launcher** (`apps/launcher`, `cargo build --release -p
+  launcher`): a window for Windows and Linux that detects the machine,
+  recommends settings with a reason for each, writes `settings.cfg`, builds
+  and warms `victory.exe`, starts the game (through `tools/linux/play.sh`
+  on Linux) and restarts it when asked. Steam Deck mode with controller
+  navigation and its own profile (FSR 3.1, level of detail 0.15, frame
+  generation 2x, ray tracing off); a Logs page whose shareable report takes
+  out user names, host names and home paths; `--auto --dry-run` without a
+  window ([docs/launcher.md](docs/launcher.md)).
+
+### Fixes
+
+- **Audio dropouts on small CPUs** (`runtime_nice`, `VICTORY_RUNTIME_NICE`,
+  default `auto`, restart): on 4 cores / 8 threads the game's sound cut out
+  712 to 754 times a minute (10–20 ms each). The title's own mixer missed
+  its blocks: Windows thread priorities do not reach Linux under Wine, so
+  it competed equally with ~80 threads of ours and the drivers'. Under
+  Wine, our and the drivers' threads now run at Linux nice 19 when there
+  are 8 logical processors or fewer (`auto`), the title's and the audio
+  threads at 0: 64 to 102 dropouts a minute (about 9 times fewer), the frame
+  time the same (median 64.6 against 64.65 ms). Bigger machines keep 0;
+  `0`–`19` forces a value ([docs/audio-dropouts.md](docs/audio-dropouts.md)).
+- Audio counters every 10 s (`VICTORY_AUDIO_STATS`, `0` off); two audio
+  options that measured as nothing stay off (`audio_ahead_ms`,
+  `audio_buffer_ms`).
+- Mouse look keeps a held diagonal's direction (the stick's length is
+  limited, not each axis).
+- **Frame generation 3x and 4x are gone from the menu.** AMD's frame
+  generation makes one frame between two rendered ones, so they were always
+  held to 2x; `frame_generation` is now none, 1x or 2x, and a file's `3x`
+  or `4x` (and `on`) reads as `2x`.
+
+### Tools
+
+- `VICTORY_BENCH_STILL=1` (since v2.0) keeps the game's idle camera from
+  starting; every v3.0 number above was taken with it.
+- `VICTORY_AB` can switch `VICTORY_LINE_PACE`, `VICTORY_UPSCALER` and
+  `VICTORY_FSR_ALT` (FSR 3.1) live for in-process A/Bs. Diagnostics build:
+  `titleaudit` logs the title's settings and the values derived from them.
+- `VICTORY_MNK_TEST` and `VICTORY_TEST_AUTORESTART` drive mouse and
+  keyboard and auto restart in test runs.
+
+### Known issues
+
+- **Windows with an RX 9070 (native Direct3D 12)** reportedly faults on the
+  first gameplay frame on v2.0. It is not diagnosed and was not reproduced
+  here (no such card). If you have one, a DRED log helps: build the
+  diagnostics build (`--profile diag --features diagnostics`), run with
+  `VICTORY_D3D12_DRED=light` (or the VIctory Launcher's **Crash report**
+  diagnostics run) and attach the log to an issue.
+- `game_trees` high or ultra makes distant trees disappear (an island's
+  woods turn to a few single trees); it is marked experimental.
+- The `runtime_nice` fix is for the title's mixer under Wine on Linux; on
+  Windows thread priorities already apply and it does nothing.
+- The v2.0 known issues still apply (below).
+
 ## v2.0
 
 Measured on an AMD Strix Halo APU under Linux and Proton at the fixed test

@@ -798,15 +798,14 @@ mod tests {
 
     #[test]
     fn every_value_the_settings_offer_is_one_the_file_takes() {
+        // (Fields without a setting any more: the title reads none of them,
+        // from the file or as it runs; their switches still reach the file.)
         for t in TUNABLES {
-            let (_, s) = crate::SETTINGS
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.env == t.env)
-                .unwrap_or_else(|| panic!("{} has no setting", t.env));
+            let Some(s) = crate::SETTINGS.iter().find(|s| s.env == t.env) else {
+                continue;
+            };
             assert_eq!(s.section, "Game graphics", "{}", s.key);
             assert_eq!(s.default, GAME, "{}", s.key);
-            assert!(!s.live, "{}", s.key);
             let crate::Kind::Choice(names) = s.kind else {
                 panic!("{} is no choice", s.key)
             };
@@ -827,7 +826,7 @@ mod tests {
             .iter()
             .filter(|s| s.section == "Game graphics")
             .count();
-        assert_eq!(ours, TUNABLES.len());
+        assert!(ours <= TUNABLES.len());
     }
 
     #[test]

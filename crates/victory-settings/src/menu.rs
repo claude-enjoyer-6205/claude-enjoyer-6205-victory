@@ -92,6 +92,47 @@ fn status() -> String {
     STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// How long the menu shows that the game restarts before it does.
+const RESTART_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The restart under way (`auto_restart`): the settings it applies. The
+/// menu shows only that, and takes no more keys.
+static RESTARTING: Mutex<Option<Vec<&'static str>>> = Mutex::new(None);
+
+/// What ends the process to restart it: the runtime's ([`on_restart`]).
+static RESTART: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what ends the process when the menu closes with restart settings
+/// changed and `auto_restart` on. Without it nothing restarts.
+pub fn on_restart(restart: fn()) {
+    let _ = RESTART.set(restart);
+}
+
+/// Whether the menu is restarting the game.
+pub fn restarting() -> bool {
+    RESTARTING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Whether a key that took the menu from `was_open` to `open` restarts the
+/// game: it closed it, `auto_restart` is on and settings wait for a restart.
+fn restarts(was_open: bool, open: bool, auto: bool, pending: &[&str]) -> bool {
+    was_open && !open && auto && !pending.is_empty()
+}
+
+/// The menu while the game restarts: what it applies and what is lost.
+fn restart_lines(names: &[&str]) -> Vec<Line> {
+    let mut lines = vec![Line::of(1, "SETTINGS", FRAME), Line::of(1, "", INK), Line::of(1, "Restarting to apply:", WARN)];
+    let mut names = wrap(&names.join(", "), COLUMNS - 4);
+    if names.len() > 4 {
+        names.truncate(4);
+        names[3] = format!("{}...", names[3].chars().take(COLUMNS - 8).collect::<String>());
+    }
+    lines.extend(names.into_iter().map(|text| Line::of(3, text, VALUE)));
+    lines.push(Line::of(1, "", INK));
+    lines.push(Line::of(1, "Unsaved progress since the last autosave is lost.", FAINT));
+    lines
+}
+
 /// Where the menu stands: the section open (`None`: the list of
 /// sections), the section picked on that list, and the setting picked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,12 +222,23 @@ fn place() -> Place {
 
 /// Takes a key. Whether it was the menu's (the title must not see it).
 pub fn key(key: Key) -> bool {
-    let Some(out) = act(key, is_open(), place(), &crate::snapshot()) else {
+    if restarting() {
+        return true;
+    }
+    let was_open = is_open();
+    let Some(out) = act(key, was_open, place(), &crate::snapshot()) else {
         return false;
     };
     PICKED.store(out.at.picked, Ordering::Release);
     SECTION.store(out.at.section.unwrap_or(NO_SECTION), Ordering::Release);
     TOP.store(out.at.top, Ordering::Release);
+    if out.open != was_open {
+        let pending = crate::pending_restart();
+        if restarts(was_open, out.open, crate::auto_restart(), &pending) {
+            restart(pending);
+            return true;
+        }
+    }
     if OPEN.swap(out.open, Ordering::AcqRel) != out.open {
         tracing::info!("settings menu {}", if out.open { "opened" } else { "closed" });
     }
@@ -197,12 +249,34 @@ pub fn key(key: Key) -> bool {
     true
 }
 
+/// Keeps the menu open showing that the game restarts to apply `pending`,
+/// then has the runtime end the process ([`on_restart`]). The settings file
+/// already holds every change (each is written as it is made).
+fn restart(pending: Vec<&'static str>) {
+    let Some(&end) = RESTART.get() else {
+        tracing::warn!(?pending, "auto restart: nothing to restart the game with; the menu just closes");
+        OPEN.store(false, Ordering::Release);
+        touch();
+        return;
+    };
+    tracing::info!(?pending, "settings menu closed: auto restart to apply them");
+    *RESTARTING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+    touch();
+    let _ = std::thread::Builder::new().name("victory-auto-restart".into()).spawn(move || {
+        std::thread::sleep(RESTART_NOTICE);
+        end();
+    });
+}
+
 /// The menu in a few words, for a window's caption (it shows a change at
 /// once, where the picture waits for the title's next frame). `None` while
 /// the menu is closed.
 pub fn caption() -> Option<String> {
     if !is_open() {
         return None;
+    }
+    if let Some(names) = RESTARTING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Some(format!("SETTINGS > Restarting to apply: {}", names.join(", ")));
     }
     let shown = crate::snapshot();
     let at = place();
@@ -479,8 +553,10 @@ pub fn picture(width: usize, height: usize) -> Option<Arc<Picture>> {
     }
     let revision = revision();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = crate::snapshot();
-    let lines = lines(&shown, place());
+    let lines = match RESTARTING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(names) => restart_lines(names),
+        None => lines(&crate::snapshot(), place()),
+    };
     let scale = scale_for(lines.len(), width, height)?;
     if let Some((s, picture)) = last.as_ref()
         && *s == scale
@@ -562,7 +638,7 @@ mod tests {
     fn up_and_down_go_round_a_section_and_left_and_right_change() {
         let mut shown = shown();
         let sections = sections();
-        let (_, range) = &sections[section_of(at("game_lod_scale"))];
+        let (_, range) = &sections[section_of(at("game_texture_lod"))];
         let (first, last) = (range.start, range.end - 1);
         assert_eq!(act(Key::Up, true, inside(first), &shown).unwrap().at.picked, last);
         assert_eq!(act(Key::Down, true, inside(last), &shown).unwrap().at.picked, first);
@@ -678,6 +754,24 @@ mod tests {
         assert_eq!(inside[0].pieces[0].1, format!("SETTINGS > {}", SETTINGS[0].section.to_uppercase()));
         assert!(inside[1].pieces.iter().any(|(_, text, _)| text == "Preset"));
         assert_eq!(inside[1].paper, PICKED_PAPER);
+    }
+
+    #[test]
+    fn closing_with_restart_settings_changed_restarts_only_with_auto_restart() {
+        let pending = ["Tree quality"];
+        assert!(restarts(true, false, true, &pending));
+        assert!(!restarts(true, false, false, &pending), "auto_restart off: as before");
+        assert!(!restarts(true, false, true, &[]), "nothing waits for a restart");
+        assert!(!restarts(false, true, true, &pending), "opening the menu");
+        assert!(!restarts(true, true, true, &pending), "moving in it");
+        let lines = restart_lines(&["Tree quality"; 40]);
+        assert!(lines.iter().any(|l| l.pieces.iter().any(|p| p.1 == "Restarting to apply:")));
+        assert!(lines.len() <= 9, "the names are cut short");
+        for line in &lines {
+            for (column, text, _) in &line.pieces {
+                assert!(column + text.chars().count() <= COLUMNS, "{text}");
+            }
+        }
     }
 
     #[test]

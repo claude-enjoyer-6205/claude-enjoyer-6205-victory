@@ -540,11 +540,12 @@ fn swap_chain_env() -> Option<bool> {
     })
 }
 
-/// The library, if its swap chain can be made: the upscaler is `fsr4` and
+/// The library, if its swap chain can be made: the upscaler is `fsr4` (or
+/// `fsr3.1`) and
 /// the frame-generation library is there. If not, why not is noted.
 fn library() -> Option<&'static Api> {
-    let why = if crate::upscale::upscaler() != crate::upscale::Upscaler::Fsr4 {
-        "the upscaler setting is not fsr4"
+    let why = if !crate::upscale::upscaler().amd() {
+        "the upscaler setting is not fsr4 or fsr3.1"
     } else {
         match ffx::api() {
             None => "no FidelityFX libraries",

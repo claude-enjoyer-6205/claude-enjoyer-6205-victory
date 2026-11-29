@@ -123,6 +123,52 @@ If your work is here and not named, or named wrongly, please open an issue.
   AVX2 merge, and the ports of upstream issues #2234 and #2844; its speed
   switches were measured as nothing here and stay off.
 
+## Ported for v3.0
+
+- **[ItsMK1/VIctory-MnK-patches](https://github.com/ItsMK1/VIctory-MnK-patches)**
+  (GPL-3.0): the mouse and keyboard module the two forks below took theirs
+  from, and its bindings format (`Input = key, key`).
+- **vibr** (VI-BR-PORT, by edsuuu): "input: mouse and keyboard drive the pad"
+  (`VICTORY_MNK_BINDINGS`, commits 0a563a9e9, 9f707404a, 7ee43b292): the
+  bindings file format and its variable name, a mouse movement lifted past
+  the stick's dead zone, and the turn stopping 40 ms after the mouse does.
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
+  mouse and keyboard as a menu setting with a default bindings file written
+  on first use, the mouse freed while the settings menu is open, and the
+  bindings read again when the file changes (commits 4715a4286, 2a66ef1b7,
+  f4608f0c5).
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
+  (PR #295): the PC-style layout that is the default bindings, mouse look by
+  warping the cursor with its smoothing, F2 / `~`, and the cursor hidden over
+  the window (`kbm_controls`, already in v2.0).
+
+What is new here for the controls ([docs/controls.md](docs/controls.md)):
+the mouse and keyboard merged with any controller in either pad mode, the
+mouse captured automatically and freed by the settings menu, the focus and
+the title's menu keys, a click to capture it again, the bindings as a
+setting (`mouse_bindings`), the right stick and the mouse keys in the
+bindings file, and the `VICTORY_MNK_TEST` hook.
+
+## Ideas from eikkapine/victory-amd (RAZDA4A-XEN dev)
+
+[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) re-exports
+crossducking/RAZDA4A-XEN's development line. The first is on; the other four
+are opt-in (`=1`): one combined A/B gave no gain on the test machine. None of its code was run, built
+or copied; these were read in its source (commits 2b88c2e and 803a301) and
+written anew here:
+
+- **`VICTORY_MESH_ONE_DIM`** (on): mesh records of one dimension, (n, 0, 0),
+  run as (n, 1, 1) in both indirect clamps; they drew nothing before and the
+  title's beaches came out black (their source credits ReVIctory).
+- **`VICTORY_MAP_SAME`**: xmem's page changes pass over a page asked to show
+  what it shows already.
+- **`VICTORY_CLAMP_FENCED`**: a batched indirect clamp opened right after the
+  title's barrier group leaves out its own full wait.
+- **`VICTORY_TEXBACK_ONCE`**: a flight lands each texture read-back range
+  once, from the last list that copied it.
+- **`VICTORY_JOIN_BARRIERS`**: host state changes and the title's barriers
+  held and sent in one `ResourceBarrier` (`host/rec.rs`).
+
 ## Read and compared against
 
 No code of these is in this release, or none that could be traced to them;

@@ -34,6 +34,9 @@ pub enum Kind {
     /// A number from `min` to `max`, written with `decimals` places; the
     /// menu moves it by `step`.
     Number { min: f64, max: f64, step: f64, decimals: usize },
+    /// Any text (a file's path). The switch is the text itself, or empty for
+    /// `default`; the menu turns it between `default` and `other`.
+    Text { other: &'static str },
 }
 
 /// One line of the file.
@@ -60,6 +63,11 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("frame_generation", "1", "2x"),
     ("frame_generation", "off", "none"),
     ("frame_generation", "0", "none"),
+    // AMD's frame generation makes one frame between two: 3x and 4x were held to 2x.
+    ("frame_generation", "3x", "2x"),
+    ("frame_generation", "4x", "2x"),
+    // Ray tracing quality ultra crashed the game at start: read as low (tested).
+    ("game_rt_quality", "ultra", "low"),
     ("unified_memory", "1", "on"),
     ("unified_memory", "0", "off"),
     ("unified_memory", "true", "on"),
@@ -85,13 +93,18 @@ pub const SETTINGS: &[Setting] = &[
         key: PRESET,
         label: "Preset",
         env: "VICTORY_PRESET",
-        kind: Kind::Choice(&[("custom", "custom"), ("balanced", "balanced"), ("performance", "performance")]),
+        kind: Kind::Choice(&[
+            ("custom", "custom"),
+            ("balanced", "balanced"),
+            ("performance", "performance"),
+            ("ultra_perf", "ultra_perf"),
+        ]),
         default: "custom",
         // (Its own value changes nothing; the settings it sets are each live
         // or restart as marked.)
         live: true,
         section: "Preset",
-        help: "Sets resolution, scale and game graphics at once. balanced: the defaults. RT stays.",
+        help: "Resolution, scale and game graphics at once. ultra_perf: fastest. RT stays.",
     },
     Setting {
         key: "ambient_level",
@@ -187,13 +200,13 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         label: "Upscaler",
         env: "VICTORY_UPSCALER",
-        kind: Kind::Choice(&[("fsr4", "fsr4"), ("fsr1", "fsr1"), ("bilinear", "bilinear")]),
+        kind: Kind::Choice(&[("fsr4", "fsr4"), ("fsr3.1", "fsr3.1"), ("fsr1", "fsr1"), ("bilinear", "bilinear")]),
         default: "fsr4",
-        // (FSR 4's context is made with the title's upscaler, or by the
-        // first frame after a change to fsr4.)
+        // (AMD's context, FSR 4's or FSR 3.1's, is made with the title's
+        // upscaler, or by the first frame after a change to it.)
         live: true,
         section: "Display",
-        help: "FSR 4: AMD's libraries where the title upscales, else a plain filter. Changes at once.",
+        help: "fsr4: AMD FSR 4. fsr3.1: AMD FSR 3.1, about 1 ms faster than FSR 4, a little softer.",
     },
     Setting {
         key: "sharpness",
@@ -333,13 +346,13 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         label: "Frame generation",
         env: "VICTORY_FRAME_GENERATION",
-        kind: Kind::Choice(&[("none", "none"), ("1x", "1x"), ("2x", "2x"), ("3x", "3x"), ("4x", "4x")]),
+        kind: Kind::Choice(&[("none", "none"), ("1x", "1x"), ("2x", "2x")]),
         default: "none",
         // (From `none` with the system's swap chain, AMD's is made in its
         // place at the next present, and the system's again after `none`.)
         live: true,
         section: "Frame generation",
-        help: "Frames shown per frame rendered (AMD FSR). 3x, 4x: held to 2x. 1x: pacing alone.",
+        help: "Frames shown per frame rendered (AMD FSR makes one between). 1x: pacing alone.",
     },
     Setting {
         key: "frame_gen_mode",
@@ -491,10 +504,50 @@ pub const SETTINGS: &[Setting] = &[
         help: "The driver recompiles shaders in the background (restart). Off is an experiment.",
     },
     Setting {
+        key: "audio_ahead_ms",
+        label: "Audio decoded ahead (ms)",
+        env: "VICTORY_AUDIO_AHEAD_MS",
+        kind: Kind::Number { min: 0.0, max: 500.0, step: 20.0, decimals: 0 },
+        default: "0",
+        live: true,
+        section: "Performance",
+        help: "Sound decoded ahead of the game's reads. 0: as it reads (no gain was measured).",
+    },
+    Setting {
+        key: "audio_buffer_ms",
+        label: "Audio output buffer (ms)",
+        env: "VICTORY_AUDIO_BUFFER_MS",
+        kind: Kind::Number { min: 0.0, max: 200.0, step: 10.0, decimals: 0 },
+        default: "0",
+        live: false,
+        section: "Performance",
+        help: "Shortest sound buffer the game gets from the host (restart). 0: what it asks.",
+    },
+    Setting {
+        key: "runtime_nice",
+        label: "Our threads yield (nice)",
+        env: "VICTORY_RUNTIME_NICE",
+        // auto: 19 with 8 logical processors or fewer (Steam Deck class),
+        // else 0 (`modules::audio::first` in victory-hle). Any other number
+        // 0-19 in the environment is taken as it is.
+        kind: Kind::Choice(&[
+            ("auto", "auto"),
+            ("0", "0"),
+            ("5", "5"),
+            ("10", "10"),
+            ("15", "15"),
+            ("19", "19"),
+        ]),
+        default: "auto",
+        live: false,
+        section: "Performance",
+        help: "Linux: our threads yield to the game's so its sound keeps up. auto: on <= 8 CPUs.",
+    },
+    Setting {
         key: "level_of_detail",
         label: "Level of detail",
         env: "VICTORY_LOD_LEVEL",
-        kind: Kind::Number { min: 0.3, max: 1.0, step: 0.05, decimals: 2 },
+        kind: Kind::Number { min: 0.1, max: 1.0, step: 0.05, decimals: 2 },
         default: "1.00",
         live: true,
         section: "Performance",
@@ -511,14 +564,45 @@ pub const SETTINGS: &[Setting] = &[
         help: "No intro films, and the first screen's A is pressed for you (launcher; restart).",
     },
     Setting {
+        key: AUTO_RESTART,
+        label: "Auto restart",
+        env: "VICTORY_AUTO_RESTART",
+        kind: ON_OFF,
+        default: "off",
+        // (Read when the menu closes: see `menu`.)
+        live: true,
+        section: "Start",
+        help: "On: closing the menu after changing a (restart) setting restarts the game.",
+    },
+    Setting {
+        key: "mouse_keyboard",
+        label: "Mouse and keyboard",
+        env: "VICTORY_MNK",
+        kind: ON_OFF,
+        default: "off",
+        live: true,
+        section: "Controls",
+        help: "Mouse and keyboard, beside any controller. The mouse is captured in play; F2 frees it.",
+    },
+    Setting {
+        key: "mouse_bindings",
+        label: "Key bindings",
+        env: "VICTORY_MNK_BINDINGS",
+        kind: Kind::Text { other: "bindings.ini" },
+        default: "default",
+        live: true,
+        section: "Controls",
+        help: "default: built-in keys. Else a file, in the data folder if relative, made if missing.",
+    },
+    Setting {
         key: "kbm_controls",
-        label: "Keyboard and mouse",
+        label: "PC keys, F2 mouse look",
         env: "VICTORY_KBM_GTA",
         kind: ON_OFF,
         default: "on",
         live: true,
         section: "Controls",
-        help: "PC-style keyboard and mouse on the stand-in pad. F2 or ~: mouse look on and off.",
+        help: "Mouse and keyboard off: keys use the bindings anyway; the mouse looks after F2 or ~.",
     },
     Setting {
         key: "mouse_sensitivity",
@@ -528,7 +612,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "1.0",
         live: true,
         section: "Controls",
-        help: "How far mouse look turns for a mouse movement (keyboard and mouse on).",
+        help: "How far mouse look turns for a mouse movement.",
     },
     Setting {
         key: "mouse_invert_y",
@@ -551,74 +635,24 @@ pub const SETTINGS: &[Setting] = &[
         help: "Runs the title's structure builder (restart): the night sky needs it. Rays miss.",
     },
     Setting {
-        key: "game_lod_scale",
-        label: "LOD scale",
-        env: "VICTORY_GAME_LOD_SCALE",
-        kind: Kind::Choice(&[("game", "game"), ("0.5", "0.5"), ("0.6", "0.6"), ("0.8", "0.8"), ("1.0", "1.0"), ("1.2", "1.2"), ("1.5", "1.5")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "No effect: the game keeps its own. Use Performance > Level of detail.",
-    },
-    Setting {
-        key: "game_grass_lod",
-        label: "Grass LOD",
-        env: "VICTORY_GAME_GRASS_LOD",
-        kind: Kind::Choice(&[("game", "game"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1.0"), ("1.5", "1.5")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "How far grass reaches (grassLod). Lower: faster.",
-    },
-    Setting {
         key: "game_texture_lod",
         label: "Texture LOD scale",
         env: "VICTORY_GAME_TEXTURE_LOD",
-        kind: Kind::Choice(&[("game", "game"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1.0"), ("1.5", "1.5"), ("2.0", "2.0")]),
+        kind: Kind::Choice(&[("game", "game"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1.0"), ("1.5", "1.5"), ("2.0", "2.0")]),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "Scale on the distances textures lose detail at (texLodScale_Global). Unmeasured.",
-    },
-    Setting {
-        key: "game_decoration_shift",
-        label: "Decoration resolution",
-        env: "VICTORY_GAME_DECORATION_SHIFT",
-        kind: Kind::Choice(&[("game", "game"), ("0", "0"), ("1", "1"), ("2", "2")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "Resolution shift of decorations (decorationResolutionShift). Higher: smaller, faster.",
-    },
-    Setting {
-        key: "game_small_cull",
-        label: "Small object culling",
-        env: "VICTORY_GAME_SMALL_CULL",
-        kind: Kind::Choice(&[("game", "game"), ("0.5", "0.5"), ("1.0", "1.0"), ("2.0", "2.0"), ("4.0", "4.0")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "Size under which small objects are not drawn (smallCullThreshold). Higher: fewer.",
+        help: "Distance scale of texture detail (texLodScale_Global; live). No change seen yet.",
     },
     Setting {
         key: "game_mip_bias",
         label: "Texture mip bias",
         env: "VICTORY_GAME_MIP_BIAS",
-        kind: Kind::Choice(&[("game", "game"), ("-1.0", "-1.0"), ("-0.5", "-0.5"), ("0.0", "0.0"), ("0.5", "0.5"), ("1.0", "1.0")]),
+        kind: Kind::Choice(&[("game", "game"), ("-1.0", "-1.0"), ("-0.5", "-0.5"), ("0.0", "0.0"), ("0.5", "0.5"), ("1.0", "1.0"), ("2.0", "2.0"), ("3.0", "3.0")]),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "Texture sharpness (manualMipBias). Below 0: sharper; above 0: blurrier, lighter.",
-    },
-    Setting {
-        key: "game_anisotropic",
-        label: "Anisotropic filtering",
-        env: "VICTORY_GAME_ANISOTROPIC",
-        kind: Kind::Choice(&[("game", "game"), ("0", "0"), ("2", "2"), ("4", "4"), ("8", "8"), ("16", "16")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "Texture filtering at slanting angles (anisotropicFiltering). Higher: sharper floors.",
+        help: "Texture sharpness (manualMipBias; game: -1.5). Higher: blurrier. On new textures.",
     },
     Setting {
         key: "game_motion_blur",
@@ -626,9 +660,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_MOTION_BLUR",
         kind: Kind::Choice(GAME_ON_OFF),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "The title's motion blur (motionBlur).",
+        help: "The title's motion blur (motionBlur; live).",
     },
     Setting {
         key: "game_motion_blur_scale",
@@ -636,29 +670,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_MOTION_BLUR_SCALE",
         kind: Kind::Choice(&[("game", "game"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1.0")]),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "Strength of the title's motion blur (motionBlurScale).",
-    },
-    Setting {
-        key: "game_water_reflection_size",
-        label: "Water reflection size",
-        env: "VICTORY_GAME_WATER_REFLECTION_SIZE",
-        kind: Kind::Choice(&[("game", "game"), ("256x128", "256x128"), ("512x256", "512x256"), ("1024x512", "1024x512")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "Size of the picture reflected in water (waterReflectionResX, Y). Smaller: faster.",
-    },
-    Setting {
-        key: "game_ssro_samples",
-        label: "SSRO samples",
-        env: "VICTORY_GAME_SSRO_SAMPLES",
-        kind: Kind::Choice(&[("game", "game"), ("1", "1"), ("2", "2"), ("4", "4")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "Samples of the title's screen-space occlusion (ssroSampleCount). Fewer: faster.",
+        help: "Strength of the title's motion blur (motionBlurScale; live).",
     },
     Setting {
         key: "game_screen_shadows",
@@ -666,9 +680,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_SCREEN_SHADOWS",
         kind: Kind::Choice(&[("game", "game"), ("0", "0"), ("1", "1"), ("2", "2"), ("3", "3")]),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "Sun shadows traced on screen (directionalScreenSpaceShadowQuality). Unmeasured.",
+        help: "Sun shadows traced on screen (directionalScreenSpaceShadowQuality; live).",
     },
     Setting {
         key: "game_particle_shadows",
@@ -676,19 +690,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_PARTICLE_SHADOWS",
         kind: Kind::Choice(GAME_ON_OFF),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "Smoke, sparks and other particles cast shadows (shadowParticleShadows).",
-    },
-    Setting {
-        key: "game_long_shadows",
-        label: "Long shadows",
-        env: "VICTORY_GAME_LONG_SHADOWS",
-        kind: Kind::Choice(GAME_ON_OFF),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "Shadows reach further (shadowLongShadows; off in the title's file). On: slower.",
+        help: "Smoke, sparks and particles cast shadows (shadowParticleShadows; live).",
     },
     Setting {
         key: "game_tree_tessellation",
@@ -696,9 +700,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_TREE_TESSELLATION",
         kind: Kind::Choice(GAME_ON_OFF),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "Tessellated trees (treeTessellationEnabled; off in the title's file). On: slower.",
+        help: "Tessellated trees (treeTessellationEnabled; live; the game: off).",
     },
     Setting {
         key: "game_sharpen",
@@ -706,19 +710,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_SHARPEN",
         kind: Kind::Choice(GAME_ON_OFF),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "The title's own sharpening pass (sharpenEnabled), before ours.",
-    },
-    Setting {
-        key: "game_fsr_sharpen",
-        label: "Title FSR sharpening",
-        env: "VICTORY_GAME_FSR_SHARPEN",
-        kind: Kind::Choice(&[("game", "game"), ("0.0", "0.0"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.6", "0.6"), ("0.8", "0.8"), ("1.0", "1.0")]),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "Sharpening of the title's own FSR pass (fsrSharpen).",
+        help: "The title's own sharpening pass (sharpenEnabled; live), before ours.",
     },
     Setting {
         key: "game_vrs",
@@ -726,9 +720,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_VRS",
         kind: Kind::Choice(GAME_ON_OFF),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "(experimental) Coarser shading where it shows less (vrsEnabled). Off in the file.",
+        help: "Coarser shading where it shows less (vrsEnabled; live; the game: off).",
     },
     Setting {
         key: "game_sun_shadows",
@@ -738,7 +732,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "game",
         live: false,
         section: "Game graphics",
-        help: "(experimental) Sun shadow map (directionalShadowQuality): 1536, 1280, 2048, 4096 px.",
+        help: "(experimental) Sun shadow map (directionalShadowQuality; restart). Game: medium.",
     },
     Setting {
         key: "game_local_shadows",
@@ -746,9 +740,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_LOCAL_SHADOWS",
         kind: Kind::Choice(GAME_LEVELS),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "(experimental) Shadows of lamps and other local lights (localShadowQuality).",
+        help: "(experimental) Shadows of lamps and local lights (localShadowQuality; live).",
     },
     Setting {
         key: "game_grass_shadows",
@@ -756,29 +750,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_GRASS_SHADOWS",
         kind: Kind::Choice(GAME_LEVELS),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "(experimental) Quality of the shadows grass casts (shadowGrassShadows).",
-    },
-    Setting {
-        key: "game_reflections",
-        label: "Reflection quality",
-        env: "VICTORY_GAME_REFLECTIONS",
-        kind: Kind::Choice(GAME_LEVELS),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "(experimental) The title's reflection quality (reflectionQuality).",
-    },
-    Setting {
-        key: "game_water_reflections",
-        label: "Water reflection quality",
-        env: "VICTORY_GAME_WATER_REFLECTIONS",
-        kind: Kind::Choice(GAME_LEVELS),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "(experimental) Quality of reflections on water (waterReflectionQuality).",
+        help: "(experimental) Shadows grass casts (shadowGrassShadows; live; the game: low).",
     },
     Setting {
         key: "game_volumetric_light",
@@ -786,9 +760,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_VOLUMETRIC_LIGHT",
         kind: Kind::Choice(GAME_LEVELS),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "(experimental) Light in fog and haze (volumetricsLightingQuality).",
+        help: "(experimental) Light in fog (volumetricsLightingQuality; live; game: low).",
     },
     Setting {
         key: "game_volumetric_march",
@@ -796,9 +770,9 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_VOLUMETRIC_MARCH",
         kind: Kind::Choice(GAME_LEVELS),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "(experimental) Steps taken through fog and haze (volumetricsRaymarchQuality).",
+        help: "(experimental) Steps through fog (volumetricsRaymarchQuality; live; game: medium).",
     },
     Setting {
         key: "game_trees",
@@ -806,29 +780,21 @@ pub const SETTINGS: &[Setting] = &[
         env: "VICTORY_GAME_TREES",
         kind: Kind::Choice(GAME_LEVELS),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "(experimental) Detail of trees (treeQuality).",
+        help: "(experimental) Tree detail (treeQuality; live; game: low). High, ultra: far trees go.",
     },
     Setting {
         key: "game_rt_quality",
         label: "Ray tracing quality",
         env: "VICTORY_GAME_RT_QUALITY",
-        kind: Kind::Choice(GAME_LEVELS),
+        // Ultra stops the game at start (the title's own check, 0x80000003,
+        // while it makes its compute pipelines): not offered.
+        kind: Kind::Choice(&[("game", "game"), ("low", "Low"), ("medium", "Medium"), ("high", "High")]),
         default: "game",
-        live: false,
+        live: true,
         section: "Game graphics",
-        help: "(experimental) Detail of the ray-tracing structures (bvhQuality). No off value.",
-    },
-    Setting {
-        key: "game_render_scale",
-        label: "Render scale",
-        env: "VICTORY_GAME_RENDER_SCALE",
-        kind: Kind::Choice(GAME_SCALES),
-        default: "game",
-        live: false,
-        section: "Game graphics",
-        help: "(experimental) The title's own render scale (scalingMode). Value names inferred.",
+        help: "(experimental) Ray-tracing structure detail (live). Ultra crashed the game.",
     },
 ];
 
@@ -841,32 +807,21 @@ const BALANCED: &[(&str, &str)] = &[
     ("render_scale", "1.0"),
     ("upscale_mode", "performance"),
     ("level_of_detail", "1.00"),
-    ("game_grass_lod", "game"),
     ("game_texture_lod", "game"),
-    ("game_decoration_shift", "game"),
-    ("game_small_cull", "game"),
     ("game_mip_bias", "game"),
-    ("game_anisotropic", "game"),
     ("game_motion_blur", "game"),
     ("game_motion_blur_scale", "game"),
-    ("game_water_reflection_size", "game"),
-    ("game_ssro_samples", "game"),
     ("game_screen_shadows", "game"),
     ("game_particle_shadows", "game"),
-    ("game_long_shadows", "game"),
     ("game_tree_tessellation", "game"),
     ("game_sharpen", "game"),
-    ("game_fsr_sharpen", "game"),
     ("game_vrs", "game"),
     ("game_sun_shadows", "game"),
     ("game_local_shadows", "game"),
     ("game_grass_shadows", "game"),
-    ("game_reflections", "game"),
-    ("game_water_reflections", "game"),
     ("game_volumetric_light", "game"),
     ("game_volumetric_march", "game"),
     ("game_trees", "game"),
-    ("game_render_scale", "game"),
 ];
 
 /// `performance`: lighter game graphics at a 0.75 render scale. The same
@@ -875,35 +830,48 @@ const PERFORMANCE: &[(&str, &str)] = &[
     ("render_resolution", "1920x1080"),
     ("render_scale", "0.75"),
     ("upscale_mode", "performance"),
-    ("level_of_detail", "0.50"),
-    ("game_grass_lod", "0.5"),
+    ("level_of_detail", "0.40"),
     ("game_texture_lod", "game"),
-    ("game_decoration_shift", "1"),
-    ("game_small_cull", "2.0"),
     ("game_mip_bias", "game"),
-    ("game_anisotropic", "game"),
     ("game_motion_blur", "off"),
     ("game_motion_blur_scale", "game"),
-    ("game_water_reflection_size", "256x128"),
-    ("game_ssro_samples", "1"),
     ("game_screen_shadows", "0"),
     ("game_particle_shadows", "off"),
-    ("game_long_shadows", "off"),
     ("game_tree_tessellation", "off"),
     ("game_sharpen", "game"),
-    ("game_fsr_sharpen", "game"),
     ("game_vrs", "game"),
     // Medium, not low: the title's medium sun shadow map is the smaller one
     // (1280 px against low's 1536).
     ("game_sun_shadows", "medium"),
     ("game_local_shadows", "low"),
     ("game_grass_shadows", "low"),
-    ("game_reflections", "low"),
-    ("game_water_reflections", "low"),
     ("game_volumetric_light", "low"),
     ("game_volumetric_march", "low"),
     ("game_trees", "low"),
-    ("game_render_scale", "game"),
+];
+
+/// `ultra_perf`: the cheapest of everything, looks aside, at
+/// [`PERFORMANCE`]'s upscaling (render size, scale and mode).
+const ULTRA_PERFORMANCE: &[(&str, &str)] = &[
+    ("render_resolution", "1920x1080"),
+    ("render_scale", "0.75"),
+    ("upscale_mode", "performance"),
+    ("level_of_detail", "0.15"),
+    ("game_texture_lod", "0.5"),
+    ("game_mip_bias", "1.0"),
+    ("game_motion_blur", "off"),
+    ("game_motion_blur_scale", "game"),
+    ("game_screen_shadows", "0"),
+    ("game_particle_shadows", "off"),
+    ("game_tree_tessellation", "off"),
+    ("game_sharpen", "off"),
+    ("game_vrs", "on"),
+    ("game_sun_shadows", "medium"),
+    ("game_local_shadows", "low"),
+    ("game_grass_shadows", "low"),
+    ("game_volumetric_light", "low"),
+    ("game_volumetric_march", "low"),
+    ("game_trees", "low"),
 ];
 
 /// Every preset by name, and the values it gives the settings it covers.
@@ -925,7 +893,8 @@ const PERFORMANCE: &[(&str, &str)] = &[
 /// - A switch set in the environment holds its setting as ever: a preset
 ///   neither changes it nor turns `custom` for it. A preset held by the
 ///   environment fills the settings without a line and never turns `custom`.
-pub const PRESETS: &[(&str, &[(&str, &str)])] = &[("balanced", BALANCED), ("performance", PERFORMANCE)];
+pub const PRESETS: &[(&str, &[(&str, &str)])] =
+    &[("balanced", BALANCED), ("performance", PERFORMANCE), ("ultra_perf", ULTRA_PERFORMANCE)];
 
 /// The values of the preset called `name`; `None` for `custom`.
 pub fn preset(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
@@ -939,6 +908,21 @@ pub const DEFAULTED: &str = "VICTORY_SETTINGS_DEFAULTED";
 
 /// The file's name in the data folder.
 pub const FILE_NAME: &str = "settings.cfg";
+
+/// The key of the setting that restarts the game when the menu closes with
+/// restart settings changed ([`menu`]).
+pub const AUTO_RESTART: &str = "auto_restart";
+
+/// Written into the data folder (beside [`FILE_NAME`]) just before the
+/// runtime ends itself to restart with changed settings: a launcher that
+/// finds it deletes it and starts the game again. (Under Proton the process's
+/// exit code does not reliably reach the launcher's shell.)
+pub const RESTART_MARKER: &str = "restart.request";
+
+/// The process's exit code when it ends itself to restart ([`RESTART_MARKER`]):
+/// for launchers on Windows, where it arrives as it is. (EX_TEMPFAIL; no other
+/// exit of the runtime uses it.)
+pub const RESTART_EXIT_CODE: u32 = 75;
 
 fn number(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
@@ -973,6 +957,8 @@ impl Setting {
             Kind::Number { min, max, decimals, .. } => {
                 number(text).map(|v| format!("{:.decimals$}", v.clamp(min, max) + 0.0))
             }
+            Kind::Text { .. } if text.is_empty() || text.eq_ignore_ascii_case("default") => Some("default".to_owned()),
+            Kind::Text { .. } => Some(text.to_owned()),
         }
     }
 
@@ -996,6 +982,8 @@ impl Setting {
             Kind::Number { decimals, .. } => {
                 number(value).map_or_else(|| value.to_owned(), |v| short(v, decimals))
             }
+            Kind::Text { .. } if value == "default" => String::new(),
+            Kind::Text { .. } => value.to_owned(),
         }
     }
 
@@ -1018,7 +1006,7 @@ impl Setting {
                 .find(|(_, e)| e.eq_ignore_ascii_case(env))
                 .map(|(name, _)| (*name).to_owned())
                 .or_else(|| self.alias(env)),
-            Kind::Number { .. } => self.normalise(env),
+            Kind::Number { .. } | Kind::Text { .. } => self.normalise(env),
         };
         known.unwrap_or_else(|| env.to_owned())
     }
@@ -1042,6 +1030,7 @@ impl Setting {
                 let steps = (now / step).round() + if up { 1.0 } else { -1.0 };
                 format!("{:.decimals$}", (steps * step).clamp(min, max) + 0.0)
             }
+            Kind::Text { other } => (if value == "default" { other } else { "default" }).to_owned(),
         }
     }
 
@@ -1051,6 +1040,7 @@ impl Setting {
             Kind::Toggle { .. } => "on, off".to_owned(),
             Kind::Choice(names) => names.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", "),
             Kind::Number { min, max, decimals, .. } => format!("{} to {}", short(min, decimals), short(max, decimals)),
+            Kind::Text { other } => format!("default, or a file ({other}: in the data folder)"),
         }
     }
 }
@@ -1295,6 +1285,12 @@ impl State {
         e.env.is_none() && !SETTINGS[index].live && e.current != e.started
     }
 
+    /// The menu's names of every setting that was changed and waits for
+    /// the next start ([`State::pending`]), in the menu's order.
+    pub fn pending_labels(&self) -> Vec<&'static str> {
+        (0..SETTINGS.len()).filter(|&i| self.pending(i)).map(|i| SETTINGS[i].label).collect()
+    }
+
     /// What the switch `env` is set to now, if it is a setting's: the
     /// user's own text, a live setting's value now, or another's as the
     /// run started with it.
@@ -1458,6 +1454,7 @@ pub fn init(file: &Path) {
     *state() = Some((file.to_owned(), new, text));
     GENERATION.fetch_add(1, Ordering::AcqRel);
     let _ = std::thread::Builder::new().name("victory-settings".into()).spawn(watch);
+    test_autorestart();
 }
 
 /// Takes the file's text when it is not the text last read or written.
@@ -1513,6 +1510,57 @@ pub fn change(index: usize, value: &str) -> Result<bool, Refused> {
         changed();
     }
     Ok(any)
+}
+
+/// The menu's names of the settings changed in this run that wait for the
+/// next start. Empty before [`init`].
+pub fn pending_restart() -> Vec<&'static str> {
+    state().as_ref().map(|(_, state, _)| state.pending_labels()).unwrap_or_default()
+}
+
+/// Whether `auto_restart` is on now.
+pub fn auto_restart() -> bool {
+    let env = find(AUTO_RESTART).expect("auto_restart is a setting").1.env;
+    var(env).is_some_and(|v| v.trim() == "1")
+}
+
+/// The data folder: the settings file's. `None` before [`init`].
+pub fn folder() -> Option<PathBuf> {
+    let guard = state();
+    let (path, _, _) = guard.as_ref()?;
+    Some(path.parent().unwrap_or(Path::new(".")).to_owned())
+}
+
+/// Where [`RESTART_MARKER`] goes: beside the settings file. `None` before
+/// [`init`].
+pub fn restart_marker() -> Option<PathBuf> {
+    let guard = state();
+    let (path, _, _) = guard.as_ref()?;
+    Some(path.parent().unwrap_or(Path::new(".")).join(RESTART_MARKER))
+}
+
+/// `VICTORY_TEST_AUTORESTART=<seconds>`: a test of `auto_restart` without a
+/// keyboard. That many seconds into the run the menu opens,
+/// `game_sun_shadows` is set to `low` (a restart setting; `game_trees`, used
+/// before, is live now) and the menu closes, as F9 would.
+/// A run that already starts with `low` changes nothing, so the restarted
+/// game stays up.
+fn test_autorestart() {
+    let Some(secs) = std::env::var("VICTORY_TEST_AUTORESTART").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+        return;
+    };
+    let _ = std::thread::Builder::new().name("victory-test-autorestart".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        let (index, setting) = find("game_sun_shadows").expect("a setting");
+        debug_assert!(!setting.live, "the test needs a restart setting");
+        tracing::info!(secs, auto_restart = auto_restart(), "test: auto restart: the menu opens, game_sun_shadows = low");
+        menu::key(menu::Key::Toggle);
+        let _ = change(index, "low");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if menu::is_open() {
+            menu::key(menu::Key::Toggle);
+        }
+    });
 }
 
 /// Every setting for the menu: value, whether the environment holds it,
@@ -1642,11 +1690,12 @@ mod tests {
         let s = find("frame_generation").unwrap().1;
         assert_eq!(s.normalise("on").as_deref(), Some("2x"));
         assert_eq!(s.normalise("OFF").as_deref(), Some("none"));
-        assert_eq!(s.normalise("3X").as_deref(), Some("3x"));
+        assert_eq!(s.normalise("3X").as_deref(), Some("2x"), "3x and 4x read as 2x");
+        assert_eq!(s.normalise("4x").as_deref(), Some("2x"));
         assert_eq!(s.normalise("5x"), None);
         assert_eq!(s.from_env("1"), "2x", "the toggle's switch");
         assert_eq!(s.from_env("0"), "none");
-        assert_eq!(s.to_env("4x"), "4x");
+        assert_eq!(s.to_env("2x"), "2x");
         for (key, _, now) in ALIASES {
             let (_, s) = find(key).unwrap();
             assert_eq!(s.normalise(now).as_deref(), Some(*now), "{key}");
@@ -1750,6 +1799,26 @@ mod tests {
     }
 
     #[test]
+    fn pending_restart_settings_are_detected() {
+        let (mut state, _, _) = State::new(&default_text(), &env(&[("VICTORY_UPSCALE_MODE", "quality")]));
+        assert!(state.pending_labels().is_empty(), "nothing changed yet");
+        state.change(index("ambient_level"), "0.9").unwrap();
+        state.change(index(AUTO_RESTART), "on").unwrap();
+        assert!(state.pending_labels().is_empty(), "live changes wait for nothing");
+        assert_eq!(state.var("VICTORY_AUTO_RESTART").as_deref(), Some("1"), "auto_restart is live");
+        state.change(index("game_sun_shadows"), "low").unwrap();
+        state.change(index("ray_tracing"), "off").unwrap();
+        assert_eq!(state.change(index("upscale_mode"), "performance"), Err(Refused::SetInEnvironment));
+        assert_eq!(state.pending_labels(), ["Ray tracing builder", "Sun shadow quality"], "in the menu's order");
+        state.change(index("game_sun_shadows"), "game").unwrap();
+        assert_eq!(state.pending_labels(), ["Ray tracing builder"], "changed back: nothing to restart for");
+        // the restarted run starts with them: nothing waits
+        let (next, _, _) = State::new(&state.text(), &env(&[]));
+        assert!(next.pending_labels().is_empty());
+        assert_eq!(next.value(index("ray_tracing")), "off");
+    }
+
+    #[test]
     fn an_edited_file_is_taken_while_running() {
         let (mut state, _, _) = State::new("ambient_level = 0.5\n", &env(&[("VICTORY_SHARPNESS", "0.2")]));
         assert_eq!(state.reload("ambient_level = 0.5\n# nothing new\n"), (false, vec![]));
@@ -1789,6 +1858,27 @@ mod tests {
         }
         assert!(file.unknown().is_empty());
         assert!(text.lines().all(|l| l.len() <= 130));
+    }
+
+    #[test]
+    fn a_text_setting_takes_a_path_or_default() {
+        let (_, s) = find("mouse_bindings").unwrap();
+        assert_eq!(s.normalise("  ").as_deref(), Some("default"));
+        assert_eq!(s.normalise("Default").as_deref(), Some("default"));
+        assert_eq!(s.normalise(r"C:\Users\me\keys.ini").as_deref(), Some(r"C:\Users\me\keys.ini"));
+        assert_eq!(s.to_env("default"), "");
+        assert_eq!(s.to_env("bindings.ini"), "bindings.ini");
+        assert_eq!(s.from_env(""), "default");
+        assert_eq!(s.from_env("my keys.ini"), "my keys.ini");
+        // the menu turns it between the built-in keys and the data folder's file
+        assert_eq!(s.step("default", true), "bindings.ini");
+        assert_eq!(s.step("bindings.ini", false), "default");
+        assert_eq!(s.step(r"D:\x.ini", true), "default");
+        // through the file and back
+        let (state, set, bad) = State::new("mouse_bindings = \"my keys.ini\"\n", &|_| None);
+        assert!(bad.is_empty());
+        assert!(set.iter().any(|(env, v)| *env == "VICTORY_MNK_BINDINGS" && v == "my keys.ini"));
+        assert_eq!(state.value(index("mouse_bindings")), "my keys.ini");
     }
 
     #[test]
@@ -1838,11 +1928,11 @@ mod tests {
                 assert!(*key != "ray_tracing" && *key != "game_rt_quality", "{name} covers {key}");
             }
         }
-        let text = "game_rt_quality = ultra\nray_tracing = on\n";
+        let text = "game_rt_quality = medium\nray_tracing = on\n";
         let (mut state, _, _) = State::new(text, &env(&[]));
         for name in ["performance", "balanced", "performance", "custom"] {
             state.change(index(PRESET), name).unwrap();
-            assert_eq!(state.value(index("game_rt_quality")), "ultra", "{name}");
+            assert_eq!(state.value(index("game_rt_quality")), "medium", "{name}");
             assert_eq!(state.value(index("ray_tracing")), "on", "{name}");
         }
         let (state, _, _) = State::new("preset = performance\ngame_rt_quality = high\n", &env(&[]));
@@ -1857,7 +1947,7 @@ mod tests {
         assert_eq!(state.change(index(PRESET), "performance"), Ok(true));
         assert_eq!(state.value(index(PRESET)), "performance");
         assert_eq!(values_of(&state, PERFORMANCE), wanted_of(PERFORMANCE));
-        assert!(state.pending(index("render_scale")) && state.pending(index("game_trees")));
+        assert!(state.pending(index("render_scale")) && !state.pending(index("game_trees")));
         assert!(!state.pending(index("render_resolution")), "the same as before");
         assert!(!state.pending(index(PRESET)));
         assert_eq!(state.var("VICTORY_RENDER_SCALE").as_deref(), Some("1.0"), "restart: as the run started");
@@ -1887,7 +1977,7 @@ mod tests {
         assert_eq!(state.change(index("game_trees"), "high"), Ok(true));
         assert_eq!(state.value(index(PRESET)), "custom");
         assert_eq!(File::parse(&state.text()).get(PRESET), Some("custom"));
-        assert_eq!(state.value(index("level_of_detail")), "0.50", "the others stay");
+        assert_eq!(state.value(index("level_of_detail")), "0.40", "the others stay");
         // and back to the preset's value: still custom (a preset is chosen, not guessed)
         state.change(index("game_trees"), "low").unwrap();
         assert_eq!(state.value(index(PRESET)), "custom");
@@ -1918,7 +2008,7 @@ mod tests {
         assert!(!state.pending(index("render_scale")), "the run starts with them");
         assert_eq!(set_of(&set, "VICTORY_RENDER_SCALE"), Some("0.75"));
         assert_eq!(set_of(&set, "VICTORY_GAME_TREES"), Some("Low"));
-        assert_eq!(state.var("VICTORY_LOD_LEVEL").as_deref(), Some("0.5"));
+        assert_eq!(state.var("VICTORY_LOD_LEVEL").as_deref(), Some("0.4"));
         // a line with the preset's own value: still performance
         let (state, _, _) = State::new("preset = performance\ngame_trees = LOW\n", &env(&[]));
         assert_eq!(state.value(index(PRESET)), "performance");
@@ -1926,12 +2016,12 @@ mod tests {
         let (mut state, set, _) = State::new("preset = performance\ngame_trees = high\n", &env(&[]));
         assert_eq!(state.value(index(PRESET)), "custom");
         assert_eq!(state.value(index("game_trees")), "high");
-        assert_eq!(state.value(index("level_of_detail")), "0.50", "the rest from the preset");
+        assert_eq!(state.value(index("level_of_detail")), "0.40", "the rest from the preset");
         assert_eq!(set_of(&set, "VICTORY_GAME_TREES"), Some("High"));
         assert!(state.take_edited() && !state.take_edited());
         let file = File::parse(&state.text());
         assert_eq!(file.get(PRESET), Some("custom"));
-        assert_eq!(file.get("level_of_detail"), Some("0.50"));
+        assert_eq!(file.get("level_of_detail"), Some("0.40"));
         assert_eq!(file.get("game_trees"), Some("high"));
         let (again, _, _) = State::new(&state.text(), &env(&[]));
         assert_eq!(values_of(&again, PERFORMANCE)[..4], values_of(&state, PERFORMANCE)[..4]);
@@ -1957,11 +2047,11 @@ mod tests {
         assert!(any && bad.is_empty());
         assert_eq!(state.value(index(PRESET)), "performance");
         assert_eq!(values_of(&state, PERFORMANCE), wanted_of(PERFORMANCE));
-        assert!(state.pending(index("game_trees")));
+        assert!(!state.pending(index("game_trees")), "live");
         assert!(state.take_edited());
         assert_eq!(File::parse(&state.text()).get("game_trees"), Some("low"));
         // the same preset, a covered line edited: custom
-        let text = state.text().replace("level_of_detail = 0.50", "level_of_detail = 1.00");
+        let text = state.text().replace("level_of_detail = 0.40", "level_of_detail = 1.00");
         assert!(state.reload(&text).0);
         assert_eq!(state.value(index(PRESET)), "custom");
         assert_eq!(state.value(index("level_of_detail")), "1.00");

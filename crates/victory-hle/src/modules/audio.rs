@@ -28,6 +28,10 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+#[cfg(windows)]
+mod first;
+#[cfg(windows)]
+mod host;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -374,6 +378,10 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// When a title's take left its ring empty, until a block is written.
+    drained: Option<Instant>,
+    /// When the input ran out, until the title gives more.
+    starved: Option<Instant>,
     trace: Trace,
 }
 
@@ -472,6 +480,8 @@ impl Xma {
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            drained: None,
+            starved: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -495,6 +505,7 @@ impl Xma {
         let Some(voice) = lock(&self.voices[index as usize]).take() else {
             return;
         };
+        stats::UNPLAYED.fetch_add(voice.pcm.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -521,6 +532,7 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        let found = ring_blocks(context, size);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -532,6 +544,21 @@ impl Xma {
             t.taken += blocks as usize;
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
+            // The freed blocks are filled here, on the title's thread, from
+            // what the decoder has ready ([`ahead_ms`]): the title's next
+            // read does not wait for our thread to be scheduled.
+            if ahead_ms() > 0 {
+                fill(context, voice);
+            }
+            let live = !voice.ended || !voice.pcm.is_empty();
+            if live && ring_blocks(context, size) == 0 && voice.drained.is_none() {
+                voice.drained = Some(Instant::now());
+                stats::bump(&stats::DRAINS);
+            }
+            stats::bump(&stats::TAKES);
+            if live && (found == 0 || blocks == 0) {
+                stats::bump(&stats::EMPTY_TAKES);
+            }
         }
         drop(slot);
         wake_decoder();
@@ -541,12 +568,21 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
-                pump(context, voice);
-                active += 1;
+        let ahead = ahead_ms();
+        // Rounds of a few frames a voice, its lock let go between: the
+        // title's takes wait on it, and our thread can be preempted.
+        for round in 0..1000 {
+            let mut more = false;
+            for index in 0..self.voices.len() as u32 {
+                if let (Some(context), Some(voice)) =
+                    (self.context(index), &mut *lock(&self.voices[index as usize]))
+                {
+                    more |= pump(context, voice, ahead);
+                    active += usize::from(round == 0);
+                }
+            }
+            if !more {
+                break;
             }
         }
         let took = start.elapsed();
@@ -556,21 +592,46 @@ impl Xma {
     }
 }
 
-fn pump(context: Context, voice: &mut Voice) {
+/// Blocks between the read and write blocks of a ring of `size`.
+fn ring_blocks(context: Context, size: u32) -> u32 {
+    let write = context.field(0, 27, 5) % size;
+    let read = context.field(9, 0, 5) % size;
+    match (write == read, context.field(1, 31, 1)) {
+        (true, 0) => size,
+        (true, _) => 0,
+        _ => (write + size - read) % size,
+    }
+}
+
+/// `VICTORY_AUDIO_AHEAD_MS` (setting `audio_ahead_ms`, default 0): how far
+/// each voice is decoded past its ring; the title's takes are refilled from
+/// it at once, on the title's thread. 0: decoded only as far as the ring has
+/// room, by our thread. Off: with 4 cores busy the decoding thread waits in
+/// the run queue but its rings were never found empty (`empty 0.00/s`), the
+/// dropouts were the title's mixer (`first`), and 120 ms ahead decoded 37%
+/// more than was played (voices disabled with samples left), +100-170 ms/s
+/// of decoding on the busy cores (measured on 4 busy cores).
+fn ahead_ms() -> u64 {
+    static SET: victory_settings::Cached = victory_settings::Cached::new();
+    SET.get("VICTORY_AUDIO_AHEAD_MS", |v| {
+        v.and_then(|v| v.trim().parse::<f64>().ok()).map_or(0, |ms| ms.clamp(0.0, 1000.0) as u64)
+    })
+}
+
+/// `ms` in interleaved samples of this context.
+fn ahead_samples(context: Context, ms: u64) -> usize {
+    const RATES: [usize; 4] = [24_000, 32_000, 44_100, 48_000];
+    RATES[context.field(1, 27, 2) as usize] * context.channels() * ms as usize / 1000
+}
+
+/// Writes decoded samples into the ring while it has room: whole blocks,
+/// and the final padded tail.
+fn fill(context: Context, voice: &mut Voice) {
     let size = context.field(0, 22, 5);
     if size == 0 {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        // A skipped frame or an input boundary can advance the decoder without
-        // producing samples. Publish only complete blocks, except the final
-        // padded tail. Limit empty steps so a broken looping voice cannot hold
-        // its lock or stall other voices for the whole decoding pass.
-        for _ in 0..8 {
-            if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
-                break;
-            }
-        }
         if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
             return;
         }
@@ -587,6 +648,9 @@ fn pump(context: Context, voice: &mut Voice) {
             pair.copy_from_slice(&sample.to_le_bytes());
         }
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+        if let Some(at) = voice.drained.take() {
+            stats::refilled(at.elapsed());
+        }
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
         // The read block is the title's: taken modulo the ring like the
@@ -598,6 +662,42 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+}
+
+/// Fills the ring, and decodes a few frames towards `ahead` ms of samples
+/// waiting past it (a block at least while the ring has room); true if it
+/// stopped short of that and can go on.
+fn pump(context: Context, voice: &mut Voice, ahead: u64) -> bool {
+    if context.field(0, 22, 5) == 0 {
+        return false;
+    }
+    let target = ahead_samples(context, ahead);
+    // A skipped frame or an input boundary can advance the decoder without
+    // producing samples: 8 steps at most, so a broken looping voice cannot
+    // hold its lock or stall other voices.
+    for _ in 0..8 {
+        fill(context, voice);
+        let want = match context.field(1, 31, 1) {
+            1 => target.max(SAMPLES_PER_BLOCK),
+            _ => target,
+        };
+        if voice.pcm.len() >= want {
+            return false;
+        }
+        let produced = voice.trace.frames;
+        if !decode(context, voice) {
+            fill(context, voice);
+            return false;
+        }
+        // Two frames (about 21 ms at 48 kHz) a turn.
+        if voice.trace.frames >= produced + 2 {
+            fill(context, voice);
+            return true;
+        }
+    }
+    fill(context, voice);
+    // Steps without a frame (a broken loop): no more this pass.
+    false
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -612,6 +712,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             return false;
         }
         voice.ended = false;
+        if let Some(at) = voice.starved.take() {
+            stats::bump(&stats::RESUMES);
+            stats::RESUME_MAX_US.fetch_max(at.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -620,6 +724,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
+            // Out of input while decoding ahead: the title may still refill
+            // it before what is decoded has played out (the hardware would
+            // not have got this far yet), so the voice does not end now.
+            if voice.pcm.len() >= SAMPLES_PER_BLOCK {
+                return false;
+            }
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
                 let mut tail = Vec::new();
@@ -627,6 +737,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
                 voice.pcm.extend(tail);
             }
             voice.ended = true;
+            voice.starved = Some(Instant::now());
+            stats::bump(&stats::ENDS);
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -691,6 +803,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    stats::DECODED.fetch_add((pcm.len() - skip) as u64, std::sync::atomic::Ordering::Relaxed);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -739,8 +852,13 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    raise_priority();
+                    let mut last = Instant::now();
                     loop {
+                        let start = Instant::now();
                         xma().pump();
+                        stats::pass(start - last, start.elapsed());
+                        last = start;
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
@@ -748,6 +866,141 @@ fn wake_decoder() {
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
         })
         .unpark();
+}
+
+/// The decoding thread above normal: the title's mixer waits on it. (Wine
+/// as of GE-Proton 11 does not hand thread priorities to Linux: every thread
+/// stays at nice 0, so there this changes nothing; [`ahead_ms`] is what
+/// carries a busy machine.)
+fn raise_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        // SAFETY: the current thread's pseudo-handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+}
+
+/// Counters of the audio path, logged every 10 s while the title takes from
+/// voices (`audio:`); `VICTORY_AUDIO_STATS=0` keeps them out of the log.
+mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    /// The title's takes, takes from a live voice that found or took
+    /// nothing, and takes that left a live voice's ring empty.
+    pub static TAKES: AtomicU64 = AtomicU64::new(0);
+    pub static EMPTY_TAKES: AtomicU64 = AtomicU64::new(0);
+    pub static DRAINS: AtomicU64 = AtomicU64::new(0);
+    /// Samples decoded, and decoded samples a voice still held when it was
+    /// disabled (decoded ahead for nothing).
+    pub static DECODED: AtomicU64 = AtomicU64::new(0);
+    pub static UNPLAYED: AtomicU64 = AtomicU64::new(0);
+    /// Voices that ran out of input, given input again later (the title
+    /// late with packets: silence meanwhile), and the longest such wait.
+    pub static ENDS: AtomicU64 = AtomicU64::new(0);
+    pub static RESUMES: AtomicU64 = AtomicU64::new(0);
+    pub static RESUME_MAX_US: AtomicU64 = AtomicU64::new(0);
+    /// Drained rings refilled, and refilled 10 / 30 ms or more later.
+    static REFILLS: AtomicU64 = AtomicU64::new(0);
+    static REFILLS_10: AtomicU64 = AtomicU64::new(0);
+    static REFILLS_30: AtomicU64 = AtomicU64::new(0);
+    static REFILL_MAX_US: AtomicU64 = AtomicU64::new(0);
+    /// Decoding passes, their time, and gaps between passes of 10 / 30 ms
+    /// or more (the thread waiting to run: it asks every 2 ms).
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    static PASS_US: AtomicU64 = AtomicU64::new(0);
+    static GAPS_10: AtomicU64 = AtomicU64::new(0);
+    static GAPS_30: AtomicU64 = AtomicU64::new(0);
+    static GAP_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+    pub fn bump(c: &AtomicU64) {
+        c.fetch_add(1, Relaxed);
+    }
+
+    pub fn refilled(late: Duration) {
+        bump(&REFILLS);
+        if late >= Duration::from_millis(10) {
+            bump(&REFILLS_10);
+        }
+        if late >= Duration::from_millis(30) {
+            bump(&REFILLS_30);
+        }
+        REFILL_MAX_US.fetch_max(late.as_micros() as u64, Relaxed);
+    }
+
+    /// One decoding pass, begun `gap` after the last; logs when due.
+    pub fn pass(gap: Duration, took: Duration) {
+        bump(&PASSES);
+        PASS_US.fetch_add(took.as_micros() as u64, Relaxed);
+        if gap >= Duration::from_millis(10) {
+            bump(&GAPS_10);
+        }
+        if gap >= Duration::from_millis(30) {
+            bump(&GAPS_30);
+        }
+        GAP_MAX_US.fetch_max(gap.as_micros() as u64, Relaxed);
+        static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let mut last = super::lock(&LAST);
+        let since = *last.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        let s = since.elapsed().as_secs_f64();
+        let take = |c: &AtomicU64| c.swap(0, Relaxed);
+        let takes = take(&TAKES);
+        let (empty, drains) = (take(&EMPTY_TAKES), take(&DRAINS));
+        let (refills, r10, r30) = (take(&REFILLS), take(&REFILLS_10), take(&REFILLS_30));
+        let (decoded, unplayed) = (take(&DECODED), take(&UNPLAYED));
+        let (ends, resumes, resume_max) = (take(&ENDS), take(&RESUMES), take(&RESUME_MAX_US));
+        let rmax = take(&REFILL_MAX_US);
+        let (passes, pass_us) = (take(&PASSES), take(&PASS_US));
+        let (g10, g30, gmax) = (take(&GAPS_10), take(&GAPS_30), take(&GAP_MAX_US));
+        #[cfg(windows)]
+        let host = super::host::take_report();
+        #[cfg(not(windows))]
+        let host: Option<(u64, u64, u64, u64, f64, f64)> = None;
+        if takes == 0 || std::env::var_os("VICTORY_AUDIO_STATS").is_some_and(|v| v == "0") {
+            return;
+        }
+        let host = host.map_or_else(
+            || "not seen".to_owned(),
+            |(writes, dry, topups, zero, least, buffer)| {
+                format!(
+                    "{:.0} blocks/s, all zero {:.2}/s, into empty {:.2}/s ({dry}), topped up {:.0}/s, least {least:.1} ms of {buffer:.1}",
+                    writes as f64 / s,
+                    zero as f64 / s,
+                    dry as f64 / s,
+                    topups as f64 / s,
+                )
+            },
+        );
+        tracing::info!(
+            "audio: {:.1} takes/s, empty {:.2}/s, drained {:.2}/s, refilled {refills} \
+             (>=10 ms {r10}, >=30 ms {r30}, max {:.1} ms); input ran out {:.2}/s, came back {:.2}/s \
+             (max {:.0} ms later); decoded {:.0}k samples/s, {:.1}% unplayed; \
+             decoder {:.0} passes/s, \
+             {:.1} ms/s running, gaps >=10 ms {g10}, >=30 ms {g30}, max {:.1} ms; ahead {} ms; \
+             output {host}",
+            takes as f64 / s,
+            empty as f64 / s,
+            drains as f64 / s,
+            rmax as f64 / 1000.0,
+            ends as f64 / s,
+            resumes as f64 / s,
+            resume_max as f64 / 1000.0,
+            decoded as f64 / s / 1000.0,
+            unplayed as f64 * 100.0 / decoded.max(1) as f64,
+            passes as f64 / s,
+            pass_us as f64 / 1000.0 / s,
+            gmax as f64 / 1000.0,
+            super::ahead_ms(),
+        );
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -962,6 +1215,12 @@ extern "system" fn release(this: *mut Acp) {
 pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
+    }
+    // Before fmod opens its output (`System::init`, after this).
+    #[cfg(windows)]
+    {
+        host::wrap();
+        first::start();
     }
     let acp = Box::new(Acp {
         vtable: &ACP_METHODS,
@@ -1358,6 +1617,8 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            drained: None,
+            starved: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

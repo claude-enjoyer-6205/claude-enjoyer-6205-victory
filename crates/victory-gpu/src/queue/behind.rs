@@ -768,6 +768,8 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                // Held while early, for even frames (`VICTORY_LINE_PACE`).
+                crate::host::pacing::line_present();
                 // The frame after this one is the one being sent from here on.
                 super::RUN_FRAME.fetch_add(1, Relaxed);
                 if let Some((texture, state)) = texture {
@@ -1037,7 +1039,9 @@ pub(super) fn present(
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let waited = began.elapsed();
+    STATS[AT_PRESENT].fetch_add(waited.as_micros() as u64, Relaxed);
+    crate::host::pacing::title_present(began, waited.as_nanos() as u64);
 }
 
 /// For the frame-rate line.

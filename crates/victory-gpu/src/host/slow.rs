@@ -487,6 +487,7 @@ impl Frames {
             return;
         };
         let us = (now - last).as_micros().min(u128::from(u32::MAX)) as u32;
+        super::pacing::frame(us, &phases);
         let bucket = TIME_EDGES.iter().position(|&edge| us < edge * 1000).unwrap_or(TIME_EDGES.len());
         TIMES[bucket].fetch_add(1, Relaxed);
         if self.len >= LEAST {

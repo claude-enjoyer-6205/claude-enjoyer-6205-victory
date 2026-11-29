@@ -29,6 +29,8 @@ pub mod console;
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cullstat;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod titleaudit;
 
 /// Where the title's main image is mapped (set by the HLE; 0 before): the
 /// diagnostics read title globals by their image offsets.
@@ -37,6 +39,8 @@ pub static TITLE_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 mod faultbook;
 #[cfg(windows)]
 mod lodknob;
+#[cfg(windows)]
+mod titleknobs;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -153,6 +157,19 @@ pub use host::on_failure;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
+}
+
+/// For other crates' switches read like `opted_live!` (in every build): the
+/// number `VICTORY_AB` gives `switch`, if it names it ([`live_on`]).
+#[cfg(windows)]
+pub fn live_bit(switch: &str) -> Option<u32> {
+    ab::bit(switch)
+}
+
+/// Whether the switch of that number ([`live_bit`]) is on now.
+#[cfg(windows)]
+pub fn live_on(bit: u32) -> bool {
+    ab::on(bit)
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

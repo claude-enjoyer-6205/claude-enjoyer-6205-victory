@@ -10,7 +10,7 @@
 //! camera draws 18% fewer draws, 3.5 ms a frame less (the distance global
 //! alone, and the small-object cull global, change nothing).
 //!
-//! Setting (live): `VICTORY_LOD_LEVEL` (0.3-1.0, 1.0 = the title's own)
+//! Setting (live): `VICTORY_LOD_LEVEL` (0.1-1.0, 1.0 = the title's own)
 //! writes lodScale and, as the title does, the distance. A/B test
 //! (opted_live): `VICTORY_LODK_SCALE` writes lodScale `VICTORY_LODK_VALUE`
 //! (default 0.3) the same way.
@@ -78,7 +78,7 @@ fn set(g: &Global, want: Option<f32>) {
 fn number(env: &'static str, cached: &victory_settings::Cached, default: f32) -> f32 {
     f32::from_bits(cached.get(env, |v| {
         let v = v.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default);
-        u64::from(v.clamp(0.3, 1.0).to_bits())
+        u64::from(v.clamp(0.1, 1.0).to_bits())
     }) as u32)
 }
 

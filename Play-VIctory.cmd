@@ -36,5 +36,17 @@ if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+rem auto_restart (settings.cfg): exit code 75 asks to be started again with the
+rem changed settings; at most 5 restarts in a row.
+set /a "restarts=0"
+:run
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
-exit /b %errorlevel%
+set "code=%errorlevel%"
+if not "%code%"=="75" exit /b %code%
+if %restarts% geq 5 (
+  echo Auto restart: 5 restarts in a row, stopping. 1>&2
+  exit /b %code%
+)
+set /a "restarts+=1"
+echo Auto restart to apply changed settings...
+goto run

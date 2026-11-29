@@ -50,6 +50,11 @@ pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 
+/// The switches on now, a bit each (for per-frame logs to say the phase).
+pub(crate) fn bits() -> u32 {
+    BITS.load(Relaxed)
+}
+
 /// What the run has seen of the phase under way.
 struct Phase {
     started: std::time::Instant,
@@ -79,6 +84,8 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     // settings and tests.)
     #[cfg(windows)]
     crate::lodknob::frame();
+    #[cfg(windows)]
+    crate::titleknobs::frame();
     let Some(asked) = asked() else {
         return;
     };

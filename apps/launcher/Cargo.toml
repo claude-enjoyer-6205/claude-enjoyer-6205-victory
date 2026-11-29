@@ -1,0 +1,42 @@
+[package]
+name = "launcher"
+description = "Victory Launcher by Claude Enjoyer: detects the machine, picks settings, builds and starts the runtime."
+version = "3.0.0"
+edition.workspace = true
+# eframe 0.37 needs 1.95; the tree builds with 1.98.1 (rust-toolchain.toml).
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "victory-launcher"
+path = "src/main.rs"
+
+[dependencies]
+victory-settings.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+toml.workspace = true
+# The window: egui through OpenGL (glow), the lightest backend, and the
+# clipboard (Copy for sharing). MIT/Apache-2.0.
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "wayland", "x11", "clipboard"] }
+# Controllers (Steam Deck mode). MIT/Apache-2.0.
+gilrs = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

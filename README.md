@@ -27,6 +27,44 @@ It is playable in the sense of "you can walk and drive around", not smooth.
 Expect hitches while the world streams in, a long first start while shaders
 and pipelines are made, and bugs.
 
+## What is new in v3.0
+
+Measured on the same AMD Strix Halo APU under Linux and Proton, still
+camera, release builds. Shaders warmed for v2.0 are still good.
+
+| Change | Switch | Measured |
+|---|---|---|
+| Presets retuned; `ultra_perf` added | `preset = performance` / `ultra_perf` (live) | 40.5 ms (balanced) → **36.5 ms** (performance, −4 ms) and **about 36 ms** (ultra_perf, −4.5 ms) a frame; draws 5,400 → 4,500 / 4,400 |
+| Level of detail down to 0.10, set by the presets | Performance > Level of detail, `VICTORY_LOD_LEVEL` (live) | −3.5 to −4 ms at 0.3; 0.15 a further −0.5 to −0.9 ms against 0.30 |
+| Frame pacing: an early present is held to 0.9 of the recent mean | `VICTORY_LINE_PACE` (on; `=0` off, live) | frame-to-frame change 29–31 ms → 6 ms, 10th–90th percentile 17.7–62.6 → 36.1–47.2 ms, mean no worse |
+| Audio dropouts on small CPUs fixed | `runtime_nice = auto` (Linux nice 19 for our threads with ≤ 8 logical processors) | 712–754 → 64–102 dropouts a minute on 4 cores / 8 threads, frame time the same |
+| FSR 3.1 as an upscaler choice | Display > Upscaler, `upscaler = fsr3.1` (live; `fsr4` stays default) | the upscaling pass 0.74 ms of the card's time against 2.0–2.2 ms (FSR 4), a little softer |
+
+Also new:
+
+- **Game graphics settings that reach the game.** The title ignores its
+  settings.xml for graphics on this dump; the runtime now writes 15 of
+  those settings in the title's memory, live (sun shadows: restart), and
+  the 12 the title never reads are gone from the menu and the presets.
+- **Mouse and keyboard** (Controls > `mouse_keyboard`, off by default,
+  live), merged with any controller, with a bindings file
+  ([docs/controls.md](docs/controls.md)).
+- **auto_restart** (off by default): closing the menu with a restart-only
+  setting changed restarts the game with it, on Windows and Linux.
+- **The VIctory Launcher** (`apps/launcher`): detects the machine,
+  recommends settings with reasons, builds, warms and starts the game;
+  Steam Deck mode ([docs/launcher.md](docs/launcher.md)).
+- **Low-texture choices** for small machines: `game_texture_lod` 0.25,
+  `game_mip_bias` 2.0 and 3.0.
+- Every number here was taken with `VICTORY_BENCH_STILL=1`, which keeps
+  the game's idle camera from starting.
+
+Known issue: on **Windows with an RX 9070** (native Direct3D 12), v2.0
+reportedly faults on the first gameplay frame. It is undiagnosed; a DRED
+log would help (the diagnostics build with `VICTORY_D3D12_DRED=light`, or
+the launcher's Crash report run). The full list is in
+[CHANGELOG.md](CHANGELOG.md).
+
 ## What is new in v2.0
 
 Measured on an AMD Strix Halo APU under Linux and Proton (GE-Proton,
@@ -68,7 +106,7 @@ Also new:
   zocram4cc/victory-linux-perf.
 - **Windows** builds and runs the same program (`Play-VIctory.cmd`); the
   unified-memory path is Linux-only and is skipped there by itself.
-- **The launcher** (`tools/linux/play.sh`) picks the patched driver by
+- **The Linux launch script** (`tools/linux/play.sh`) picks the patched driver by
   itself, reads the settings file for what it has to decide, and rebuilds
   the program when the tree is newer than it.
 
@@ -118,6 +156,21 @@ Our own findings; work ported from other forks is credited in
   indoors, the night sky and water kept dark), and the reflection holds keep
   running so glossy floors and glass do not glare
   ([docs/visual-fixes.md](docs/visual-fixes.md)).
+- **Game settings written where the game reads them.** The title's
+  settings.xml reaches none of its graphics fields on this dump; the
+  runtime finds the title's live settings and the values its apply derives
+  from them, checks them, and writes them as it runs. Which of them the
+  title reads at all was measured one by one (15 live, 12 never read).
+- **Even frame pacing.** Frames alternated short and long because a
+  present whose lists were all translated went out at once; holding an
+  early present to 0.9 of the recent mean evens them out at no cost to the
+  mean ([docs/performance.md](docs/performance.md), rank 97).
+- **Why the sound cut out on small CPUs.** The title's own mixer missed
+  its blocks because Windows thread priorities do not reach Linux under
+  Wine; lowering our own threads' priority fixes it
+  ([docs/audio-dropouts.md](docs/audio-dropouts.md)).
+- **The VIctory Launcher**: machine detection, settings recommended with
+  reasons, build, warm, launch and restart in one window.
 - **A compact performance overlay**, settings in a file and an in-game menu
   ([docs/settings.md](docs/settings.md)).
 - **Console API correctness**: the mask of `Wait32BitValueX`, resource
@@ -175,6 +228,24 @@ Read [docs/linux-proton.md](docs/linux-proton.md) first: the script needs
 needs the patched driver or the shim built. Coming from v1.0, warm the
 shaders again: v2.0 translates them differently.
 
+### VIctory Launcher
+
+The **VIctory Launcher** (`apps/launcher`, new in v3.0) does the above for
+you on Windows and Linux: it detects the machine, recommends settings (each
+with its reason, all changeable), writes `settings.cfg`, builds and warms
+`victory.exe` on request, and starts the game (natively on Windows, through
+Proton with `tools/linux/play.sh` on Linux), restarting it when asked. It has
+a Steam Deck mode (big, controller-driven) and a Logs page that copies a
+shareable report with personal paths taken out.
+
+```sh
+cargo build --release -p launcher                  # a native build, on Windows or Linux
+target/release/victory-launcher                    # the window
+target/release/victory-launcher --auto --dry-run   # what it would choose and run
+```
+
+See [docs/launcher.md](docs/launcher.md), including how to add it to Steam.
+
 ## Documentation
 
 | | |
@@ -184,6 +255,9 @@ shaders again: v2.0 translates them differently.
 | [docs/unified-memory.md](docs/unified-memory.md) | driver-mapped unified memory: building the patched RADV, checking it, risks |
 | [docs/visual-fixes.md](docs/visual-fixes.md) | the picture fixes of v1 and v2 and how to turn each off |
 | [docs/settings.md](docs/settings.md) | the settings file and the in-game menu |
+| [docs/controls.md](docs/controls.md) | mouse and keyboard: the setting, the bindings file |
+| [docs/launcher.md](docs/launcher.md) | the VIctory Launcher: what it detects and recommends, Steam |
+| [docs/audio-dropouts.md](docs/audio-dropouts.md) | why the sound cut out on small CPUs under Wine, and the fix |
 | [docs/frame-generation.md](docs/frame-generation.md) | direct mode, pacing, vsync, the log line |
 | [docs/ray-tracing.md](docs/ray-tracing.md) | what the title does with rays, the night sky, the ambient stand-in |
 | [docs/performance.md](docs/performance.md) | every change tried, ranked by what it measured |

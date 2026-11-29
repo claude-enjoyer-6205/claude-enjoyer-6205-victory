@@ -2366,11 +2366,78 @@ impl Op {
     }
 }
 
+/// Whether [`change`] passes over a page asked to show what it shows
+/// already (`VICTORY_MAP_SAME=1`; off unless asked for; `VICTORY_AB` turns it
+/// on and off while the title runs, release builds too). Idea from
+/// eikkapine/victory-amd (RAZDA4A-XEN dev).
+fn map_same() -> bool {
+    static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+    match BIT.get_or_init(|| match victory_gpu::live_bit("VICTORY_MAP_SAME") {
+        Some(bit) => Err(bit),
+        None => Ok(std::env::var_os("VICTORY_MAP_SAME").is_some_and(|v| v != "0")),
+    }) {
+        Ok(on) => *on,
+        Err(bit) => victory_gpu::live_on(*bit),
+    }
+}
+
+/// Pages [`change`] was asked to show what they showed already: passed over
+/// ([`map_same`] on), and mapped again (off).
+static SAME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Logs [`SAME`] every 10 s or so while there is something to say.
+fn same_said() {
+    static LAST: Mutex<Option<(std::time::Instant, [u64; 2])>> = Mutex::new(None);
+    let Ok(mut last) = LAST.try_lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let n: [u64; 2] = std::array::from_fn(|i| SAME[i].load(Ordering::Relaxed));
+    let (when, before) = last.get_or_insert((now, [0; 2]));
+    let seconds = (now - *when).as_secs_f64();
+    if seconds < 10.0 {
+        return;
+    }
+    let since = [n[0] - before[0], n[1] - before[1]];
+    *last = Some((now, n));
+    tracing::info!(
+        "xmem: pages asked to show what they showed already, last {seconds:.0} s: {} passed over, {} mapped again (VICTORY_MAP_SAME); {} and {} in all",
+        since[0],
+        since[1],
+        n[0],
+        n[1]
+    );
+}
+
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // A page asked to show the page of the section it shows already, as a
+    // view of its own: unmapping and mapping it again changes nothing the
+    // title can read, but costs two system calls (wineserver requests under
+    // Wine), makes the page read-write again (its write guards are lost and
+    // come back by faults) and tells the GPU side it was unmapped. A soft
+    // view that matches is as good: it stays in the books as it is.
+    let before = ops.len();
+    let skip = map_same();
+    ops.retain(|op| {
+        let Some(want) = &op.slice else { return true };
+        let same = matches!(physical.views.get(&op.at),
+            Some((PAGE, have)) if Arc::ptr_eq(&have.section, &want.section) && have.index == want.index);
+        if same && !skip {
+            SAME[1].fetch_add(1, Ordering::Relaxed);
+        }
+        !(same && skip)
+    });
+    if skip && ops.len() < before {
+        SAME[0].fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
+    }
+    same_said();
+    if ops.is_empty() {
+        return true;
+    }
     for op in &mut ops {
         let there = physical
             .views

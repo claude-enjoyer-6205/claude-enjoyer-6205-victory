@@ -204,6 +204,35 @@ results are in [performance.md](performance.md), "Measured in this release".
 | `VICTORY_TABLE_CACHE_SLOTS` | gpu/src/table_cache.rs | 262144 (4096 to 4194304) | descriptors of the heap templates are kept in |
 | `VICTORY_TABLE_CACHE_KEY` | gpu/src/table_cache.rs | by first slot | `records`: templates found by a hash of the table's records; `views`: also with constant buffers alike |
 
+## Added for v3.0
+
+Switches added, or whose default changed, for v3.0. Defaults were read from
+the code. Measured results are in [performance.md](performance.md),
+"Measured for v3.0".
+
+| Switch | Read at | Default | What it does |
+|---|---|---|---|
+| `VICTORY_LINE_PACE` | gpu/src/host/pacing.rs (live, also in `VICTORY_AB`) | on (`0`: off) | a present the line of submissions comes to sooner than a part of the recent mean is held until then (even frame pacing) |
+| `VICTORY_LINE_PACE_PART` | gpu/src/host/pacing.rs | 0.9 (0.3 to 1.0) | that part |
+| `VICTORY_PACING_LOG` | gpu/src/host/pacing.rs | off (`1`: on) | a line per frame: the overlay's frame time with the submitting thread's held lists, heaps, card, idle and the title's wait at its present |
+| `VICTORY_LOD_LEVEL` | gpu/src/lodknob.rs (setting `level_of_detail`, live) | 1.0 | the title's lodScale; now 0.1 to 1.0 (was 0.3) |
+| `VICTORY_GAME_*` | gpu/src/titleknobs.rs, settings/src/title_graphics.rs (settings `game_*`) | `game` | now written in the title's memory as it runs (live, sun shadows at restart); 12 the title never reads are no longer settings, their switches still write settings.xml |
+| `VICTORY_PRESET` | settings/src/lib.rs (setting `preset`, live) | custom | new value `ultra_perf`; `performance` now sets level of detail 0.40 |
+| `VICTORY_UPSCALER` | gpu/src/upscale.rs (setting `upscaler`, live) | fsr4 | new value `fsr3.1`: AMD's library asked for FSR 3.1 |
+| `VICTORY_FSR_VERSION` | gpu/src/upscale.rs | unset (the library's choice) | the start of the name of the upscaler version `fsr4` runs (`3.1`, `2.3`) |
+| `VICTORY_FSR_ALT` | gpu/src/upscale.rs (only as a name in `VICTORY_AB`) | — | the A/B phases run `fsr3.1` |
+| `VICTORY_AUTO_RESTART` | settings/src/lib.rs (setting `auto_restart`, live) | off (`1`: on) | closing the menu with a restart setting changed ends the game with `restart.request` and exit code 75, for the launchers to start it again |
+| `VICTORY_TEST_AUTORESTART` | settings/src/lib.rs | unset | seconds into the run at which the menu changes a restart setting and closes (a test) |
+| `VICTORY_MNK` | hle/src/modules/gameinput.rs (setting `mouse_keyboard`, live) | off (`1`: on) | mouse and keyboard drive the pad, merged with any controller |
+| `VICTORY_MNK_BINDINGS` | hle/src/modules/gameinput/bindings.rs (setting `mouse_bindings`, live) | `default` | a bindings file ([controls.md](controls.md)) |
+| `VICTORY_MNK_TEST` | hle/src/modules/gameinput/bindings.rs | unset | keys, buttons and mouse movement injected by the second (a test) |
+| `VICTORY_RUNTIME_NICE` | hle/src/modules/audio/first.rs (setting `runtime_nice`, restart) | `auto`: 19 with 8 logical processors or fewer, else 0 | Linux nice of our and the drivers' threads under Wine; the title's and the audio threads stay 0 ([audio-dropouts.md](audio-dropouts.md)) |
+| `VICTORY_AUDIO_AHEAD_MS` | hle/src/modules/audio.rs (setting `audio_ahead_ms`, live) | 0 | XMA voices decoded that far ahead of their rings; no gain measured |
+| `VICTORY_AUDIO_BUFFER_MS` | hle/src/modules/audio/host.rs (setting `audio_buffer_ms`, restart) | 0 | the title's shared-mode output buffer lengthened; no gain measured |
+| `VICTORY_AUDIO_STATS` | hle/src/modules/audio.rs | on (`0`: off) | an `audio:` line of counters every 10 s |
+| `VICTORY_AUDIO_HOST_WRAP` | hle/src/modules/audio/host.rs | off (`1`: on) | the title's output client wrapped for the output counters |
+| `VICTORY_TKNOB_POKE` | gpu/src/titleaudit.rs (diagnostics build) | unset | writes fields of the title's settings collection (a probe) |
+
 ## Added for v2.0
 
 Switches added, or whose default changed, for v2.0. Defaults were read from
@@ -351,7 +380,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/draw | `VICTORY_BAKE_SOURCES` | gpu/src/draw.rs:2542 | on |  |  | performance.md correctness table | a | before a decoration bake, every texture slot its constants and decoration records name is uploaded on the bake's own list if not what title memory holds | from foxhound b3d49db; =0 only the pass before the bake, as before (specks on skin possible) |
 | gpu/draw | `VICTORY_BAKE_TEXTURES_MS` | gpu/src/draw.rs:182 | 1500 ms |  |  |  | a | time budget of early texture pass before character bakes | tuning knob |
 | gpu/draw | `VICTORY_BIND_CACHE` | gpu/src/draw.rs:1189 | on |  |  |  | a | skip re-setting identical render targets | =0 sets them every time (ca1d519f); rollback switch |
-| gpu/draw | `VICTORY_CARD_ACCOUNTING` | gpu/src/draw.rs:2432 | off |  |  |  | b | periodic log of card memory accounting | logging only; README-fxceless lists it among diagnostics |
+| gpu/draw | `VICTORY_CARD_ACCOUNTING` | gpu/src/draw.rs:2432 | off |  |  |  | b | periodic log of card memory accounting | logging only; the base fork's notes list it among diagnostics |
 | gpu/draw | `VICTORY_EARLY_TEXTURES_MS` | gpu/src/draw.rs:182 | 12 ms |  |  |  | a | time budget of early texture runs per frame | tuning knob |
 | gpu/draw | `VICTORY_FULL_CARD_PASS` | gpu/src/draw.rs:777 | on |  |  |  | a | full card: hold back slots needing new copy, continue pass | =0 old behaviour stalls at 257th slot (not timed); rollback switch |
 | gpu/draw | `VICTORY_HEAP_RECHECK` | gpu/src/draw.rs:792 | on |  |  |  | a | re-look at index-picked textures after upload | fix for colourless skin/hair (a803c87c); rollback switch |
@@ -630,7 +659,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/texture | `VICTORY_ALIAS_HOST_WRITTEN` | gpu/src/texture.rs:741 | on |  |  | correctness table (baked atlases) | a | a view placed over a texture the host copied into is read from that texture (`resource::alias_of`), block-compressed ones too | from zocram4cc/victory-linux-perf c8379a91 (Legendary 65498fd); =0 filled from title memory; rollback switch |
 | gpu/texture | `VICTORY_UAV_RECHECK` | gpu/src/texture.rs:765 | on |  |  | correctness table (baked atlases) | a | a card write (unordered access, once a list; copies) of a texture a placed view reads tells the texture pass its memory changed | from zocram4cc/victory-linux-perf c8379a91 (Legendary 54ebfc1); =0 not told; rollback switch |
 | gpu/tiles | `VICTORY_LEVELS_MIN_KB` | gpu/src/tiles.rs:120 | parse_floor default (~1 MB) |  |  |  | a | min texture size for levels-on-demand tiling | only acts with VICTORY_LEVELS_ON_DEMAND=1 (opt-in); dies with it |
-| gpu/tiles | `VICTORY_LEVELS_ON_DEMAND` | gpu/src/tiles.rs:81 | off |  |  | base-fork set measured slower (rank 31) | a | tiled textures given memory level by level | opt-in; part of base-fork set measured slower as a whole (performance.md row 31) but not alone; README-fxceless: still off |
+| gpu/tiles | `VICTORY_LEVELS_ON_DEMAND` | gpu/src/tiles.rs:81 | off |  |  | base-fork set measured slower (rank 31) | a | tiled textures given memory level by level | opt-in; part of base-fork set measured slower as a whole (performance.md row 31) but not alone; the base fork's notes: still off |
 | gpu/tiles | `VICTORY_TILES_TEST_CARD` | gpu/src/tiles.rs:800 | off |  |  |  | b | tiles tests on real card instead of WARP | test only |
 | gpu/timeline | `VICTORY_TIMELINE` | gpu/src/timeline/record.rs:467 | off |  |  |  | b | record timeline file | diagnostic |
 | gpu/timeline | `VICTORY_TIMELINE_AT` | gpu/src/timeline/record.rs:473 | 60 s |  |  |  | b | timeline start | diagnostic |
@@ -644,6 +673,7 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | gpu/upscale | `VICTORY_SHARPNESS` | gpu/src/upscale.rs:90 | 0.25 | yes |  | mentioned: settings.md | a | upscaler sharpness (settings) | settings entry |
 | gpu/upscale | `VICTORY_UPSCALER` | gpu/src/upscale.rs:76 | fsr4 | yes |  | mentioned: settings.md | a | upscaler choice (settings) | settings entry |
 | gpu/upscale | `VICTORY_UPSCALE_PACKED` | gpu/src/upscale.rs:454 | off |  |  | forces packed route, not run (correctness) | b | force packed R9G9B9E5 fallback route in scaler | test override; performance.md says forced route not run |
+| gpu/upscale | `VICTORY_FSR_VERSION` | gpu/src/upscale.rs (fsr_version) | unset (library's choice: 4.1.2) |  |  | mentioned: settings.md | a | start of the name of the upscaler version AMD's library runs for `upscaler` `fsr4` (`3.1`, `2.3`; it offers 4.1.2, 3.1.6, 2.3.4); the `fsr3.1` setting asks for 3.1 itself | Strix Halo, 720p to 1080p, one run by phases (`VICTORY_AB=10,VICTORY_UPSCALER,VICTORY_FSR_ALT`, twice): the upscaling pass 2.0-2.2 ms of the card's time a frame with 4.1.2, 0.74 ms with 3.1.6, next to nothing with the plain filter (`VICTORY_UPSCALER=fsr1`); frame 37.6/36.9 ms (4.1.2), 36.1/34.8 (3.1.6), 35.5/34.0 (plain). Diagnostics: `VICTORY_FSR_ALT` in `VICTORY_AB` turns the upscaler to `fsr3.1` in its phases |
 | gpu/watch | `VICTORY_ASK_EARLY` | was gpu/src/watch.rs:829 | off (2 ms if set without a number) |  |  |  | c **removed** | thread asks write watch ahead of submissions | turned off in 3ead56e1 (the early asking is off); doc comment: run cpu-2 submissions' askings none the cheaper (12-18 ms vs 9). Removable ~130 lines watch.rs:805-935 (early, note_hot, ask_early, HOT/EARLY statics) + diag line host.rs:8095; clean cut |
 | gpu/watch | `VICTORY_ASK_ONCE` | gpu/src/watch.rs:958 | on |  |  |  | a | ask write watch once per submission, not per range | kill-switch; on since run 81 (375-450 vs 573-647 ms); =0 old per-range path slower |
 | gpu/watch | `VICTORY_GUARD_ASK` | was gpu/src/watch.rs:2606 | off |  |  |  | c **removed** | always ask Windows about view memory (old way) | only selects old path; comment watch.rs:2597-2605: the question was most of 68 ms/frame of guards (run 58). Removable ~3 lines watch.rs:2603-2606; clean |
@@ -681,6 +711,9 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | hle/modules | `VICTORY_MAP_RUNS` | hle/src/modules/xmem.rs:2173 | on |  |  |  | c | =0 maps title pages one by one, not in runs | =0 restores page-by-page mapping measured 13% of main thread (41808180). Cut: runs_on() + branches xmem.rs:1455-1459,1593,1693,2359,2767 ~15 lines; plain map() still needed as fallback, so only the switch goes |
 | hle/modules | `VICTORY_MAP_THREADS` | hle/src/modules/xmem.rs:1864 | 8 (auto: by load) |  |  |  | a | threads mapping title pages side by side | tuning; diagnostics build alternates 1/8 |
 | hle/modules | `VICTORY_MOUSE_INVERT_Y` | hle/src/modules/gameinput.rs:163 | off | yes |  | mentioned: settings.md | a | inverts mouse-look Y | settings, live |
+| hle/modules | `VICTORY_MNK` | hle/src/modules/gameinput.rs (`mnk`) | off | yes |  | mentioned: settings.md, controls.md | a | mouse and keyboard play: bindings, mouse captured while playing, merged with host pads | settings mouse_keyboard, live |
+| hle/modules | `VICTORY_MNK_BINDINGS` | hle/src/modules/gameinput/bindings.rs (`current`) | built-in | yes |  | mentioned: settings.md, controls.md | a | mouse and keyboard bindings file (vibr fork's name) | settings mouse_bindings, live |
+| hle/modules | `VICTORY_MNK_TEST` | hle/src/modules/gameinput/bindings.rs (`script`) | none |  |  | mentioned: controls.md | b | injected keys, mouse buttons and mouse movement, pad readings logged | test automation |
 | hle/modules | `VICTORY_MOUSE_SENS` | hle/src/modules/gameinput.rs:149 | 1.0 | yes |  | mentioned: settings.md | a | mouse-look sensitivity | settings, live |
 | hle/modules | `VICTORY_ONE_PAD` | hle/src/modules/gameinput.rs:424 | on |  |  |  | c | =0 shows each host pad as its own device | =0 restores documented bug: controller-disconnected screen when pad switched on, duplicate players (gameinput.rs:413-420, ffdde86e). Cut: one_pad() + Hub's per-pad mode (gameinput.rs:417-425,677 plus Hub branch); size unchecked, likely not a one-liner. Weak c |
 | hle/modules | `VICTORY_PORT_PRIVATE` | hle/src/modules/xmem.rs:1481 | on (only with PORT_CONSTANTS=1 under Wine) |  |  | mentioned: in-place-plan.md | a | port 1: fresh 32-bit heap pages become private memory | only reachable with VICTORY_PORT_CONSTANTS=1, which launcher keeps off (breaks characters); effectively dormant |
@@ -694,6 +727,11 @@ Sorted by area (crate/module of the read site), then by name. "was" in
 | hle/modules | `VICTORY_STREAM_PRIORITY` | hle/src/modules/xmem.rs:1267 | on |  |  |  | a | lifts title's streaming thread above normal while mapping | A/B escape hatch, unmeasured (49d71266) |
 | hle/modules | `VICTORY_TITLE_PRIORITIES` | hle/src/modules/kernel.rs:431 | remap (on) |  |  |  | a | =0 keeps the title's own thread priorities | A/B escape hatch, unmeasured (0d065d35) |
 | hle/modules | `VICTORY_WINDOW_MAX` | hle/src/modules/lifecycle.rs:188 | none |  |  |  | a | caps window size WxH | fxceless's notes |
+| hle/modules | `VICTORY_AUDIO_AHEAD_MS` | hle/src/modules/audio.rs | 0 | yes |  | settings.md | a | XMA voices decoded ahead of their rings, refilled on the title's take | settings menu entry |
+| hle/modules | `VICTORY_AUDIO_STATS` | hle/src/modules/audio.rs | on |  |  |  | b | `audio:` counters every 10 s (takes, drained rings, decoder gaps); 0 off | diagnostics |
+| hle/modules | `VICTORY_RUNTIME_NICE` | hle/src/modules/audio/first.rs | auto (19 with <= 8 CPUs, else 0) | yes |  | settings.md, audio-dropouts.md | a | Linux nice of our and the drivers' threads under Wine, the title's stay 0 (its sound mixer keeps up on 4 cores) | settings menu entry |
+| hle/modules | `VICTORY_AUDIO_BUFFER_MS` | hle/src/modules/audio/host.rs | 0 | yes |  | audio-dropouts.md | b | title's WASAPI output kept that far ahead (event set again) | no gain measured |
+| hle/modules | `VICTORY_AUDIO_HOST_WRAP` | hle/src/modules/audio/host.rs | off |  |  | audio-dropouts.md | b | wrap the title's WASAPI client for the `audio:` output counters (zero blocks, empty buffer) | diagnostics |
 | hle/modules | `VICTORY_XMA_DUMP` | hle/src/modules/audio.rs:667 | none |  |  |  | b | dumps first 32 XMA inputs (diagnostics build) | diagnostics feature only |
 | hle/modules/audio | `VICTORY_AUDIO_CAPTURE` | hle/src/modules/audio/capture.rs:69 | off |  |  |  | b | spawns a recorder child writing game audio to named file | debug audio recorder; also logs Sleep(1) timing |
 | hle/modules/audio | `VICTORY_AUDIO_CAPTURE_OF` | hle/src/modules/audio/capture.rs:49 | unset (internal) |  |  |  | b | pid of process to record, set for recorder child | internal parent-to-child handoff of AUDIO_CAPTURE |

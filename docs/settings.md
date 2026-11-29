@@ -45,26 +45,43 @@ again.
 ## Presets
 
 `preset` (first in the menu) sets several settings at once. `custom`, the
-default, sets nothing: a file without a `preset` line runs as before. The two
+default, sets nothing: a file without a `preset` line runs as before. The
 presets cover the same settings: `render_resolution`, `render_scale`,
-`upscale_mode` and every `game_*` setting but
+`upscale_mode`, `level_of_detail` and every `game_*` setting but
 `game_rt_quality`. No preset touches ray tracing (`ray_tracing`,
 `game_rt_quality`): it stays as you set it. Nor does one touch frame generation, which stays its own switch.
 
 - **balanced**: the defaults: `render_resolution` 1920x1080, `render_scale`
-  1.0, `upscale_mode` performance, every covered
+  1.0, `upscale_mode` performance, `level_of_detail` 1.00, every covered
   `game_*` setting `game`.
 - **performance**: `render_resolution` 1920x1080, `render_scale` 0.75,
-  `upscale_mode` performance; `level_of_detail` 0.50,
-  `game_small_cull` 2.0, `game_grass_lod` 0.5, `game_grass_shadows` low,
-  `game_trees` low, `game_tree_tessellation` off, `game_sun_shadows` medium
-  (the title's medium sun shadow map is smaller than its low one: 1280
-  against 1536 px), `game_local_shadows` low, `game_particle_shadows` off,
-  `game_long_shadows` off, `game_volumetric_light` low,
-  `game_volumetric_march` low, `game_reflections` low,
-  `game_water_reflections` low, `game_water_reflection_size` 256x128,
-  `game_screen_shadows` 0, `game_ssro_samples` 1, `game_motion_blur` off,
-  `game_decoration_shift` 1; the other covered `game_*` settings `game`.
+  `upscale_mode` performance; `level_of_detail` 0.40, `game_motion_blur`
+  off, `game_particle_shadows` off, `game_volumetric_march` low; and, at the
+  title's own values on this console (so that nothing else turns them up),
+  `game_screen_shadows` 0, `game_tree_tessellation` off, `game_sun_shadows`
+  medium (the title's medium sun shadow map, 1280 px, is its smallest),
+  `game_local_shadows` low, `game_grass_shadows` low,
+  `game_volumetric_light` low, `game_trees` low; the others `game`.
+- **ultra_perf**: the cheapest of everything, looks aside, at performance's
+  upscaling (`render_resolution` 1920x1080, `render_scale` 0.75,
+  `upscale_mode` performance): performance's values, and `level_of_detail`
+  0.15, `game_texture_lod` 0.5, `game_mip_bias` 1.0, `game_sharpen` off,
+  `game_vrs` on.
+
+Measured at the deck with a still camera (release builds, three runs of
+each, a restart each; game RAM: the title process's resident memory):
+
+| preset | ms a frame | draws a frame | game RAM |
+|---|---|---|---|
+| balanced | 40.5 | 5,400 | 3.0 GB |
+| performance | 36.5 (-4) | 4,500 | 2.95 GB |
+| ultra_perf | about 36 (-4.5) | 4,400 | 2.86 GB |
+
+Level of detail is what the frame time follows (it cuts draws, and frames
+are bound by the CPU's recording of draws): 0.50 gave nothing measurable
+against 1.00, 0.40 gave -4 ms, 0.15 a further -0.5 to -0.9 ms against
+0.30. Card memory is full (its 4 GB) in all three: the title fills what it
+is given. The other game settings changed no frame time in this scene.
 
 How a preset and its settings go together:
 
@@ -100,7 +117,7 @@ Both presets have `upscale_mode` at its default, so that makes no difference.
 
 | Key | Switch | Values | Default | Applies |
 |-----|--------|--------|---------|---------|
-| `preset` | `VICTORY_PRESET` (sets the settings below; see Presets) | custom, balanced, performance | custom | live |
+| `preset` | `VICTORY_PRESET` (sets the settings below; see Presets) | custom, balanced, performance, ultra_perf | custom | live |
 | `ambient_level` | `VICTORY_AMBIENT` | 0 to 2 (0: off) | 0.30 | live |
 | `ambient_with_rt` | `VICTORY_AMBIENT_WITH_RT` | on, off | on | live |
 | `reflect_with_rt` | `VICTORY_REFLECT_WITH_RT` | on, off | on | live |
@@ -110,7 +127,7 @@ Both presets have `upscale_mode` at its default, so that makes no difference.
 | `fullscreen` | `VICTORY_FULLSCREEN` | on, off | on | live |
 | `hud` | `VICTORY_HUD` | on, off | on | live |
 | `upscale_mode` | `VICTORY_UPSCALE_MODE` (a launcher's `--console`) | performance, quality | performance | restart |
-| `upscaler` | `VICTORY_UPSCALER` | fsr4, fsr1, bilinear | fsr4 | live |
+| `upscaler` | `VICTORY_UPSCALER` | fsr4, fsr3.1, fsr1, bilinear | fsr4 | live |
 | `sharpness` | `VICTORY_SHARPNESS` | 0 to 1 (0: none) | 0.25 | live |
 | `fps_limit` | `VICTORY_FPS_LIMIT` | display, off, 18, 24, 30, 40, 45, 60, 90, 120, 144, title | display | live |
 | `vsync` | `VICTORY_VSYNC` | on, off | off | live |
@@ -121,7 +138,7 @@ Both presets have `upscale_mode` at its default, so that makes no difference.
 | `series_x_upscaler` | `VICTORY_SERIES_X_UPSCALER` | on, off | off | restart |
 | `perf_graph` | `VICTORY_PERF_GRAPH` | off, on, full | on | live |
 | `display` | `VICTORY_DISPLAY` | 0 to 8 | 1 | live |
-| `frame_generation` | `VICTORY_FRAME_GENERATION` | none, 1x, 2x, 3x, 4x (`on`, `off` read as 2x, none) | none | live |
+| `frame_generation` | `VICTORY_FRAME_GENERATION` | none, 1x, 2x (`on`, `3x`, `4x` read as 2x; `off` as none) | none | live |
 | `frame_gen_mode` | `VICTORY_FRAME_GEN_MODE` | swapchain, direct | swapchain | live |
 | `frame_gen_resolution` | `VICTORY_FRAME_GEN_RESOLUTION` (1080, 900, 720, screen) | screen, 1080p, 900p, 720p | 1080p | live |
 | `frame_gen_async` | `VICTORY_FRAME_GEN_ASYNC` | on, off | on | live |
@@ -136,40 +153,34 @@ Both presets have `upscale_mode` at its default, so that makes no difference.
 | `texture_stage_mb` | `VICTORY_TEXTURE_STAGE_MB` | 32 to 1024 | 256 | live |
 | `texture_catchup` | `VICTORY_TEXTURE_CATCHUP` | on, off | on | live |
 | `driver_background` | `VICTORY_D3D12_BACKGROUND` | on, off | on | restart |
-| `level_of_detail` | `VICTORY_LOD_LEVEL` (writes the title's lodScale global) | 0.3 to 1 | 1.00 | live |
+| `audio_ahead_ms` | `VICTORY_AUDIO_AHEAD_MS` | 0 to 500 | 0 | live |
+| `audio_buffer_ms` | `VICTORY_AUDIO_BUFFER_MS` | 0 to 200 (0: as the title asks) | 0 | restart |
+| `runtime_nice` | `VICTORY_RUNTIME_NICE` (Linux nice of our threads; auto: 19 with <= 8 CPUs, else 0; the switch takes any 0-19) | auto, 0, 5, 10, 15, 19 | auto | restart |
+| `level_of_detail` | `VICTORY_LOD_LEVEL` (writes the title's lodScale global) | 0.1 to 1 | 1.00 | live |
 | `skip_intro` | `VICTORY_AUTO_ENGAGE` (and the launcher's `-skipToIIS`) | on, off | on | restart |
+| `auto_restart` | `VICTORY_AUTO_RESTART` (see The menu) | on, off | off | live |
+| `mouse_keyboard` | `VICTORY_MNK` | on, off | off | live |
+| `mouse_bindings` | `VICTORY_MNK_BINDINGS` | default, or a file path | default | live |
 | `kbm_controls` | `VICTORY_KBM_GTA` | on, off | on | live |
 | `mouse_sensitivity` | `VICTORY_MOUSE_SENS` | 0.1 to 5 | 1.0 | live |
 | `mouse_invert_y` | `VICTORY_MOUSE_INVERT_Y` | on, off | off | live |
 | `ray_tracing` | `VICTORY_BVH_BUILDER` | on, off | on | restart |
-| `game_lod_scale` | `VICTORY_GAME_LOD_SCALE` | game, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5 | game | restart |
-| `game_grass_lod` | `VICTORY_GAME_GRASS_LOD` | game, 0.25, 0.5, 0.75, 1.0, 1.5 | game | restart |
-| `game_texture_lod` | `VICTORY_GAME_TEXTURE_LOD` | game, 0.5, 0.75, 1.0, 1.5, 2.0 | game | restart |
-| `game_decoration_shift` | `VICTORY_GAME_DECORATION_SHIFT` | game, 0, 1, 2 | game | restart |
-| `game_small_cull` | `VICTORY_GAME_SMALL_CULL` | game, 0.5, 1.0, 2.0, 4.0 | game | restart |
-| `game_mip_bias` | `VICTORY_GAME_MIP_BIAS` | game, -1.0, -0.5, 0.0, 0.5, 1.0 | game | restart |
-| `game_anisotropic` | `VICTORY_GAME_ANISOTROPIC` | game, 0, 2, 4, 8, 16 | game | restart |
-| `game_motion_blur` | `VICTORY_GAME_MOTION_BLUR` | game, on, off | game | restart |
-| `game_motion_blur_scale` | `VICTORY_GAME_MOTION_BLUR_SCALE` | game, 0.25, 0.5, 0.75, 1.0 | game | restart |
-| `game_water_reflection_size` | `VICTORY_GAME_WATER_REFLECTION_SIZE` | game, 256x128, 512x256, 1024x512 | game | restart |
-| `game_ssro_samples` | `VICTORY_GAME_SSRO_SAMPLES` | game, 1, 2, 4 | game | restart |
-| `game_screen_shadows` | `VICTORY_GAME_SCREEN_SHADOWS` | game, 0, 1, 2, 3 | game | restart |
-| `game_particle_shadows` | `VICTORY_GAME_PARTICLE_SHADOWS` | game, on, off | game | restart |
-| `game_long_shadows` | `VICTORY_GAME_LONG_SHADOWS` | game, on, off | game | restart |
-| `game_tree_tessellation` | `VICTORY_GAME_TREE_TESSELLATION` | game, on, off | game | restart |
-| `game_sharpen` | `VICTORY_GAME_SHARPEN` | game, on, off | game | restart |
-| `game_fsr_sharpen` | `VICTORY_GAME_FSR_SHARPEN` | game, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0 | game | restart |
-| `game_vrs` | `VICTORY_GAME_VRS` | game, on, off | game | restart |
+| `game_texture_lod` | `VICTORY_GAME_TEXTURE_LOD` | game, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0 | game | live |
+| `game_mip_bias` | `VICTORY_GAME_MIP_BIAS` | game, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0 | game | live |
+| `game_motion_blur` | `VICTORY_GAME_MOTION_BLUR` | game, on, off | game | live |
+| `game_motion_blur_scale` | `VICTORY_GAME_MOTION_BLUR_SCALE` | game, 0.25, 0.5, 0.75, 1.0 | game | live |
+| `game_screen_shadows` | `VICTORY_GAME_SCREEN_SHADOWS` | game, 0, 1, 2, 3 | game | live |
+| `game_particle_shadows` | `VICTORY_GAME_PARTICLE_SHADOWS` | game, on, off | game | live |
+| `game_tree_tessellation` | `VICTORY_GAME_TREE_TESSELLATION` | game, on, off | game | live |
+| `game_sharpen` | `VICTORY_GAME_SHARPEN` | game, on, off | game | live |
+| `game_vrs` | `VICTORY_GAME_VRS` | game, on, off | game | live |
 | `game_sun_shadows` | `VICTORY_GAME_SUN_SHADOWS` | game, low, medium, high, ultra | game | restart |
-| `game_local_shadows` | `VICTORY_GAME_LOCAL_SHADOWS` | game, low, medium, high, ultra | game | restart |
-| `game_grass_shadows` | `VICTORY_GAME_GRASS_SHADOWS` | game, low, medium, high, ultra | game | restart |
-| `game_reflections` | `VICTORY_GAME_REFLECTIONS` | game, low, medium, high, ultra | game | restart |
-| `game_water_reflections` | `VICTORY_GAME_WATER_REFLECTIONS` | game, low, medium, high, ultra | game | restart |
-| `game_volumetric_light` | `VICTORY_GAME_VOLUMETRIC_LIGHT` | game, low, medium, high, ultra | game | restart |
-| `game_volumetric_march` | `VICTORY_GAME_VOLUMETRIC_MARCH` | game, low, medium, high, ultra | game | restart |
-| `game_trees` | `VICTORY_GAME_TREES` | game, low, medium, high, ultra | game | restart |
-| `game_rt_quality` | `VICTORY_GAME_RT_QUALITY` | game, low, medium, high, ultra | game | restart |
-| `game_render_scale` | `VICTORY_GAME_RENDER_SCALE` | game, full, 3/4, 2/3, 1/2 | game | restart |
+| `game_local_shadows` | `VICTORY_GAME_LOCAL_SHADOWS` | game, low, medium, high, ultra | game | live |
+| `game_grass_shadows` | `VICTORY_GAME_GRASS_SHADOWS` | game, low, medium, high, ultra | game | live |
+| `game_volumetric_light` | `VICTORY_GAME_VOLUMETRIC_LIGHT` | game, low, medium, high, ultra | game | live |
+| `game_volumetric_march` | `VICTORY_GAME_VOLUMETRIC_MARCH` | game, low, medium, high, ultra | game | live |
+| `game_trees` | `VICTORY_GAME_TREES` | game, low, medium, high, ultra | game | live |
+| `game_rt_quality` | `VICTORY_GAME_RT_QUALITY` | game, low, medium, high (`ultra` crashed the game at start; read as low) | game | live |
 
 What they do:
 
@@ -263,7 +274,13 @@ What they do:
   Direct3D 12 library, run with the title's colour, depth, motion vectors
   and camera jitter; it picks FSR 4 where the card allows it and FSR 3.1
   otherwise. The frame to the window goes through FSR 1 (edge-adaptive
-  upsampling and sharpening). `fsr1`: a plain filter stands in for the
+  upsampling and sharpening). `fsr3.1`: the same, with the library asked
+  for its FSR 3.1 (3.1.6 in SDK 2.4) instead: about 1 ms of the card's time
+  less a frame than FSR 4.1.2 on a Strix Halo at 720p to 1080p, a little
+  softer. A change between `fsr4` and `fsr3.1` while running makes the
+  other's context on its first frame and starts a new history.
+  `VICTORY_FSR_VERSION` (start of a version's name, `3.1`, `2.3`) picks the
+  version `fsr4` runs. `fsr1`: a plain filter stands in for the
   title's upscaler (no anti-aliasing: a fallback), FSR 1 to the window.
   `bilinear`: plain filters for both. `sharpness` sets the sharpening of
   both. The menu's green line says what runs now.
@@ -272,7 +289,8 @@ What they do:
   `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`
   from the FidelityFX SDK's `Kits/FidelityFX/signedbin` folder (SDK 2.4
   has FSR 4.1.2) in a folder `fsr` next to `victory.exe`, or name their
-  folder in `VICTORY_FSR_DIR`. Without them `fsr4` is `fsr1`. Under Proton
+  folder in `VICTORY_FSR_DIR`; `fsr3.1` uses the same two. Without them
+  `fsr4` and `fsr3.1` are `fsr1`. Under Proton
   the library offers FSR 4 on an integrated Radeon only with
   `FSR4_UPGRADE=1` in the environment (GE-Proton 11); it needs no driver
   library, since the SDK's own FSR 4 is newer than the one Proton would
@@ -284,10 +302,10 @@ What they do:
   paced (`crates/victory-gpu/src/framegen.rs`). `none`: off. `2x`: a made
   frame between each two of the title's. `1x`: the swap chain and frame
   generation run (the frame's preparation and the pacing) but nothing is
-  made: their cost alone. `3x` and `4x` are held to `2x` (logged once):
-  the swap chain of the SDK (2.3.0) shows one made frame between two, and
-  FSR 3.1's provider makes one. A file's `on` and `off` from before still
-  read as `2x` and `none`. It needs the `fsr4` upscaler and a title that
+  made: their cost alone. There is no `3x` or `4x`: the swap chain of the
+  SDK (2.3.0) shows one made frame between two, and FSR 3.1's provider makes
+  one. A file's `on`, `3x` and `4x` from before read as `2x`, and `off` as
+  `none`. It needs the `fsr4` (or `fsr3.1`) upscaler and a title that
   upscales (`upscale_mode` `performance`): it is fed the depth, motion
   vectors and camera data the title hands its upscaler. Put
   `amd_fidelityfx_framegeneration_dx12.dll` from the same SDK beside the
@@ -303,8 +321,7 @@ What they do:
   menu go on a texture of their own that the swap chain lays over every
   frame it shows, so they are not moved with the picture. While it runs,
   `fps_limit` `display` is the monitor's rate divided by the frames shown
-  for each one rendered (half at `2x`; a third, a quarter at `3x`, `4x` if
-  they were not held to `2x`). `frame_gen_async` works the frames out on a
+  for each one rendered (half at `2x`). `frame_gen_async` works the frames out on a
   compute queue of their own, beside the next frame's work.
   `frame_gen_resolution` is the most lines frame generation works at:
   while it runs on a window taller than that, AMD's swap chain's buffers
@@ -374,76 +391,85 @@ What they do:
   in textures, and `texture_catchup` raises that pace while a long queue is
   due; the three apply from the next frame's texture pass. `texture_stage_mb`
   at its default (192) leaves the bytes to the card's memory. `driver_background` off stops the driver recompiling shaders in the
-  background (an experiment).
+  background (an experiment). `runtime_nice` (Linux, under Wine) gives our
+  own threads and the drivers' that Linux nice, so that the title's threads
+  run first: with 4 busy cores the title's sound mixer otherwise misses its
+  10 ms blocks and the game's sound cuts out many times a second. `auto`
+  (the default) does it, at 19, only when the process sees 8 logical
+  processors or fewer; on a bigger desktop other programs would outrank our
+  threads. 0 leaves every thread at nice 0. `audio_ahead_ms` decodes XMA voices that far past
+  the ring the title reads them from (0: as it reads; no gain was measured).
+  `audio_buffer_ms` keeps that much of the title's output queued at the host
+  (0: one block per period, as the title does it; no gain was measured).
 - **Start.** `skip_intro` skips the intro films and presses A on the first
   screen. The films are skipped by an argument the launcher passes; without a
   launcher only the A press applies.
-- **Controls.** `kbm_controls` swaps the keyboard's stand-in pad (the pad
-  the title sees while no controller is connected, or always with one pad)
-  for a PC-style keyboard and mouse layout, from the
-  Belobug/VIctory-Belobug-AMD fork (PR #295;
-  `crates/victory-hle/src/modules/gameinput.rs`, `PC_BUTTONS`). Off: the
+- **Controls.** Mouse and keyboard; the full guide and the default
+  bindings are in [controls.md](controls.md).
+  `mouse_keyboard` on: the keys and mouse buttons drive the pad by the
+  bindings, beside any controller (their readings merged, each axis the one
+  pushed further), and the mouse is captured while the game has the focus:
+  the cursor hidden and kept at the window's centre, its movement turning the
+  right stick (`mouse_sensitivity`, `mouse_invert_y`). The settings menu
+  (F9), losing the focus, F2 or `` ` `` / `~`, and Esc or P (the title's
+  pause menu and map) free it; a click on the window or F2 captures it
+  again. `mouse_bindings` is `default` (the built-in keys) or a bindings
+  file (relative: in the data folder; written with the defaults if it is
+  not there), read again within a second of a change.
+  `kbm_controls` (on by default, from the Belobug/VIctory-Belobug-AMD fork,
+  PR #295) is the older half of it: with `mouse_keyboard` off, the
+  keyboard's stand-in pad (the pad the title sees while no controller is
+  connected, or always with one pad) still uses the bindings, and the
+  mouse looks only while F2 or `~` has turned mouse look on. Both off: the
   stand-in pad's own keys (W/A/S/D, I/J/K/L, Z and C triggers, Q/E
-  shoulders). On:
-
-  | Key or button | Pad | | Key or button | Pad |
-  |---|---|-|---|---|
-  | W/A/S/D | left stick | | Tab | LB |
-  | mouse (in mouse look), I/J/K/L | right stick | | Q | RB |
-  | left mouse button | RT | | Ctrl (left, right) | L3 |
-  | right mouse button | LT | | C, Caps Lock, H, middle button | R3 |
-  | Shift (left, right), Enter | A | | E, Right arrow | d-pad right |
-  | Space, X | X | | M, Up arrow | d-pad up |
-  | R, Backspace | B | | Z, Down arrow | d-pad down |
-  | F | Y | | G, Left arrow | d-pad left |
-  | Esc, P | Menu | | V | View |
-
-  F2 or `` ` `` / `~` (the key left of 1 on a US layout) turns mouse look
-  on and off: the cursor is hidden over the window and put back at its
-  centre each poll (8 ms), and how far it moved turns the right stick,
-  smoothed (`mouse_sensitivity`; `mouse_invert_y` flips up and down). Esc,
-  P, losing the focus, a controller taking the stand-in pad's place and the
-  settings menu (F9) each turn it off and show the cursor. A mouse button
-  counts only when pressed over the window's client area (or in mouse
-  look), not one held from outside and dragged in. None of these keys is
-  one of the runtime's own (F3 overlay, F9 menu, F10, F11 and Alt+Enter
-  fullscreen); while the settings menu is open the title gets none of
-  them, mouse included. Under Proton the warp is `SetCursorPos` (no raw
-  input, no `ClipCursor`); a desktop that refuses pointer warps turns
-  mouse look off again at once (the log says so).
+  shoulders). None of the default keys is one of the runtime's own (F3
+  overlay, F9 menu, F10, F11 and Alt+Enter fullscreen); while the settings
+  menu is open the title gets none of them, mouse included. Under Proton
+  the warp is `SetCursorPos` (no raw input, no `ClipCursor`); a desktop that
+  refuses pointer warps turns mouse look off again at once (the log says
+  so).
 - **Ray tracing (unstable).** `ray_tracing` runs the title's structure
   builder (`docs/ray-tracing.md`). Nothing is lit by rays yet, and a run
   with it on may hang or crash: leave it off unless you are working on it.
-- **Game graphics.** The title's own graphics tunables, from the title's
-  settings file (`settings/settings.xml` in its storage folder,
-  `<data>/<title id>/storage`). Each setting is named after the field it
-  sets (in brackets in its help). `game`, the default of every one, leaves
-  the field as the title has it. The title reads the file once, at its
-  start, so every one applies at the next start.
+- **Game graphics.** The title's own graphics tunables. Each setting is
+  named after the field it sets (in brackets in its help). `game`, the
+  default of every one, leaves the title alone; a setting put back on
+  `game` gives the title its own value again.
 
-  Before the title starts (`crates/victory-settings/src/title_graphics.rs`,
-  called from `apps/victory/src/run.rs` once the storage folder is known),
-  the runtime writes each value that is not `game` into the file: in the
-  field's line, or in a new line at the end of its section (`<graphics>`
-  or `<advancedGraphics>`, the one the title reads the field from). Every
-  other line stays byte for byte. The first change keeps the title's own
-  file as `settings.xml.victory-orig`, and `settings.xml.victory-applied`
-  notes what was written. A setting put back on `game` gives its field the
-  title's own value again (or takes out the line the runtime added), as
-  long as the field still holds what the runtime wrote: if the title's own
-  menu has changed it since, the title's value stays. Before the title's
-  first start there is no file, and nothing is written until the next. The
-  log says what was done in one line:
-  `game settings  lodScale=0.800000, ...; restored grassLod`.
+  On this dump the title's settings file (`settings/settings.xml` in its
+  storage folder) reaches none of them: the title runs with its console
+  values whatever the file says (measured: every field of its settings
+  collection keeps the console's value). So the runtime writes them in
+  the title's memory as it runs (`crates/victory-gpu/src/titleknobs.rs`,
+  GTA VI Series X 1.0.2.1 only): the field in the title's settings
+  collection (which parts of the title read as they run) and every value
+  the title's settings apply works out from it (the shadow, tree and
+  volumetric values it hands on). Before it writes anything, each of them
+  must hold what the title makes of its own value, or the setting is left
+  alone and the log says so once; after that it writes only over the
+  title's value or its own. The log says
+  `VICTORY_GAME_TREES: the title's settings found (its own value 0)`.
+  All but `game_sun_shadows` are live (the title reads them each frame);
+  the sun shadow map is made at the start, so it takes a restart.
 
-  The settings marked "(experimental)" are quality levels (`low` to `ultra`,
-  written `Low` to `Ultra` as the title names them) that the title does not
-  write to its file; whether it reads them from there, and whether its own
-  presets put them back, has not been seen. `game_render_scale` writes the
-  title's names of render scales (`Mode2o3` for 2/3); which of them the
-  field takes is inferred. `game_vrs` is off in the title's file and has not
-  been tried with this runtime. None of the values turns ray tracing off. What the numbers
-  of `game_texture_lod` and `game_screen_shadows` do has not been measured.
+  What was seen with a still camera at the deck (one setting at a time, a
+  phase each): `game_trees` high or ultra makes distant trees go (an
+  island's woods turn to a few single trees: wrong, hence experimental);
+  the others change no frame time beyond the scene's own noise and nothing
+  seen in that scene (shadows, fog, blur and the like show in other
+  places, or in motion). `game_mip_bias` reaches textures loaded after the
+  change. The values of the "(experimental)" settings are the title's
+  quality levels (`low` to `ultra`); none of them turns ray tracing off.
+
+  Removed: `game_lod_scale` (the title's lodScale is `level_of_detail`),
+  and, for doing nothing on this dump: the title reads `grassLod`, `decorationResolutionShift`,
+  `anisotropicFiltering`, `waterReflectionResX/Y`, `ssroSampleCount`,
+  `fsrSharpen`, `shadowLongShadows`, `reflectionQuality`,
+  `waterReflectionQuality` and `scalingMode` from neither the file nor
+  memory as it runs (written into its settings collection while it ran:
+  no change), and `smallCullThreshold` changes nothing when written.
+  Their switches (`VICTORY_GAME_GRASS_LOD` and so on) still write the file,
+  as before (`crates/victory-settings/src/title_graphics.rs`).
 
 The defaults are the ones the project's launcher has used on an AMD APU under
 Proton. The frame-rate switches that are still experiments (`VICTORY_LATE_WAIT`,
@@ -460,6 +486,19 @@ Proton. The frame-rate switches that are still experiments (`VICTORY_LATE_WAIT`,
 
 A change is written to `settings.cfg` at once. Live settings apply at once;
 the others show `* restart`. A setting held by the environment is greyed.
+
+With `auto_restart` on, closing the menu (F9, Esc or B from the list of
+sections) while a restart setting is changed restarts the game: the menu
+shows "Restarting to apply: ..." for two seconds, then the runtime ends the
+title as a closed window does and writes `restart.request` into the data
+folder (beside `settings.cfg`), and its exit code is 75. A launcher that
+finds the file deletes it and starts the game again with the same
+environment, without rebuilding (`tools/linux/play.sh` and the VIctory
+Launcher, and `Play-VIctory.cmd` and `scripts\play.ps1` on exit code 75; at most five
+restarts in two minutes). The title is not asked to save: progress since its
+last autosave is lost. Off (the default), nothing restarts by itself.
+`VICTORY_TEST_AUTORESTART=<seconds>` tries it without a keyboard: that far into
+the run the menu opens, `game_trees` is set to `low` and the menu closes.
 
 While the menu is open the title gets no input: pads read as at rest and no
 keys are down, and the key or button that closed the menu is not passed on

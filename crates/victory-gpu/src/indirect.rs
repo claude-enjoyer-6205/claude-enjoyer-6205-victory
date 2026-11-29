@@ -136,7 +136,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // Only x counts in a console mesh record; the title's terrain
+        // tessellation leaves y and z 0, which on the host is a dispatch of
+        // nothing (its beaches came out black). With ONE_DIM a record that
+        // asks for groups runs as (x, 1, 1), as a direct dispatch does
+        // (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -301,12 +307,25 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether a mesh record that asks for groups in x runs as (x, 1, 1),
+/// whatever its y and z hold (`VICTORY_MESH_ONE_DIM`; on, `0`: y and z kept
+/// as the record has them, at most 1, so (n, 0, 0) draws nothing). Idea from
+/// eikkapine/victory-amd (RAZDA4A-XEN dev), after ReVIctory.
+fn one_dim() -> u32 {
+    u32::from(std::env::var_os("VICTORY_MESH_ONE_DIM").is_none_or(|v| v != "0"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     #[cfg(feature = "diagnostics")]
     let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        one_dim()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -574,11 +593,14 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// buffer) and of the `recent` ones after it. The table to add them to,
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
-/// clamp is not available.
+/// clamp is not available. `wait`: the pass waits for every earlier shader
+/// write first (false: the title's own barrier just did, and nothing that
+/// writes buffers came after it).
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
+    wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -605,12 +627,22 @@ pub(crate) fn open_batch(
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     {
         let _ours = crate::host::passes::ours(list, "indirect-argument clamp (batched)");
-        batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+        if !wait {
+            let n = FENCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::info!(batches = n, "batched clamps opened right after the title's barrier, without a wait of their own (VICTORY_CLAMP_FENCED)");
+            }
+        }
+        batch::record_waiting(c, &list.list, (&dst, before), budget, sources, jobs, wait);
     }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
 }
+
+/// Batches opened without a wait of their own ([`open_batch`]), since the
+/// start.
+static FENCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer.
@@ -2382,6 +2414,82 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         }
     }
 
+    /// Mesh records of one dimension, as the title's terrain writes them
+    /// ((n, 0, 0)), run as (n, 1, 1) and are charged; a record that asks for
+    /// no groups stays empty, and y and z past 1 still clamp to 1
+    /// (`one_dim`, on by default; `VICTORY_MESH_ONE_DIM=0`: (n, 0, 0) stays
+    /// empty, as before). With `VICTORY_TEST_CARD=1` on the first adapter
+    /// when there is no software one.
+    #[test]
+    fn warp_mesh_records_of_one_dimension_run_as_x_1_1() {
+        let card = || std::env::var_os("VICTORY_TEST_CARD").is_some_and(|v| v == "1");
+        let Some(mut warp) = WarpHarness::new().or_else(|| card().then(|| WarpHarness::on(false)).flatten()) else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 16;
+        let one = one_dim() != 0;
+        let records: [[u32; 3]; 5] = [[7, 0, 0], [0, 0, 0], [3, 1, 1], [4, 5, 9], [0, 1, 1]];
+        let wanted: [[u32; 3]; 5] =
+            [if one { [7, 1, 1] } else { [7, 0, 0] }, [0, 0, 0], [3, 1, 1], [4, 1, 1], [0, 1, 1]];
+        let total = STRIDE as usize * records.len();
+        let mut src = vec![0u8; total];
+        for (i, rec) in records.into_iter().enumerate() {
+            for (w, word) in rec.into_iter().chain([0xC0DE_0000 | i as u32]).enumerate() {
+                let at = i * STRIDE as usize + w * 4;
+                src[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        for ahead in [true, false] {
+            let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
+            let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+            let (readback_buf, readback_ptr, _) = warp.shared_buffer(total as u64);
+            let dst_buf = warp.default_uav(total as u64);
+            // SAFETY: mapped buffers of these sizes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), src_ptr, total);
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(readback_ptr, 0, total);
+            }
+            assert!(record_clamp_as(
+                &warp.clamp,
+                &warp.list,
+                (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src_buf, 0),
+                None,
+                (KIND_MESH, STRIDE, records.len() as u32),
+                ahead,
+            ));
+            // SAFETY: an open list; the clamp left the scratch buffer
+            // readable as arguments.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(
+                    &dst_buf,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the work is done; mapped buffers.
+            let (spent, out) = unsafe {
+                (
+                    (budget_ptr as *const u32).read_volatile(),
+                    std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4).to_vec(),
+                )
+            };
+            for (i, want) in wanted.into_iter().enumerate() {
+                assert_eq!(out[i * 4..i * 4 + 3], want, "record {i}, ahead {ahead}");
+                assert_eq!(out[i * 4 + 3], 0xC0DE_0000 | i as u32, "the word after record {i} is copied");
+            }
+            assert_eq!(spent, (if one { 7 } else { 0 } + 3 + 4) * 128, "ahead {ahead}");
+            if card() {
+                eprintln!("mesh records clamped (one_dim {one}, ahead {ahead}): {:?}, charged {spent}", out.chunks(4).map(|r| &r[..3]).collect::<Vec<_>>());
+            }
+        }
+    }
+
     #[test]
     fn warp_budget_saturates_without_wraparound_and_preserves_draw_fields() {
         let Some(mut warp) = WarpHarness::new() else {
@@ -3241,7 +3349,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
                 let (mut table, scratch) =
-                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
+                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())], true).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {

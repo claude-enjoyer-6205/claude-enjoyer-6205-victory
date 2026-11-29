@@ -122,6 +122,15 @@ title as a Series X; `VICTORY_CONSOLE` picks one outright).
 GB under the machine's RAM. A run that leaks is then ended by the kernel
 instead of freezing the desktop. `VICTORY_MEM_CAP_GB=0` turns it off.
 
+**Auto restart.** With `auto_restart = on`, when the runtime ends itself to
+apply restart settings it leaves `restart.request` in its data folder; the
+script deletes it and starts the game again with the same environment, at
+most five times in two minutes.
+
+**A window instead.** The VIctory Launcher (`apps/launcher`,
+[launcher.md](launcher.md)) runs this script for you, with the settings it
+recommends and a Steam Deck mode.
+
 ## Unified memory (AMD APUs)
 
 On an APU the card has no memory of its own, so it can read the title's

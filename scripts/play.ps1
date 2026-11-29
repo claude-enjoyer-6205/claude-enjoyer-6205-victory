@@ -37,4 +37,17 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-O
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+# auto_restart (settings.cfg): exit code 75 asks to be started again with the changed
+# settings; at most 5 restarts in 2 minutes.
+$restarts = @()
+try {
+    while ($true) {
+        & $victory run $Exe --execute
+        if ($LASTEXITCODE -ne 75) { break }
+        $now = Get-Date
+        $restarts = @($restarts | Where-Object { ($now - $_).TotalSeconds -lt 120 })
+        if ($restarts.Count -ge 5) { Write-Host 'Auto restart: 5 restarts in 2 minutes, stopping.'; break }
+        $restarts += $now
+        Write-Host 'Auto restart to apply changed settings...'
+    }
+} finally { Pop-Location }

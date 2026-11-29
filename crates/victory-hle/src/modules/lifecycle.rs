@@ -267,8 +267,8 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // Mouse look (`gameinput`, PC-style keyboard and mouse; F2 / `~`): no
-    // cursor over the client area while it is on, and the title's own (or
+    // Mouse look (`gameinput`: the mouse captured with mouse and keyboard
+    // on, or F2 / `~`): no cursor over the client area while it is on, and the title's own (or
     // the arrow) back as soon as it is off. From the Belobug/VIctory-Belobug-AMD
     // fork (PR #295).
     if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
@@ -629,12 +629,40 @@ pub fn wait_for_previous() {
     }
 }
 
+/// The exit code [`end`] ends the process with.
+static EXIT_CODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    let code = EXIT_CODE.load(Ordering::Acquire);
+    tracing::info!(code, "process exit");
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
+}
+
+/// Has the settings menu restart the game when it closes with restart
+/// settings changed and `auto_restart` on ([`victory_settings::menu`]).
+pub fn install_auto_restart() {
+    victory_settings::menu::on_restart(auto_restart);
+}
+
+/// Ends the title as a closed window does, leaving
+/// [`victory_settings::RESTART_MARKER`] in the data folder and exit code
+/// [`victory_settings::RESTART_EXIT_CODE`] for the launcher, which starts
+/// the game again.
+fn auto_restart() {
+    let pending = victory_settings::pending_restart();
+    match victory_settings::restart_marker() {
+        Some(marker) => match std::fs::write(&marker, format!("{}\n", pending.join(", "))) {
+            Ok(()) => tracing::info!(marker = %marker.display(), ?pending, "auto restart: marker written"),
+            Err(e) => tracing::warn!(marker = %marker.display(), %e, "auto restart: marker not written"),
+        },
+        None => tracing::warn!("auto restart: no data folder for the marker"),
+    }
+    EXIT_CODE.store(victory_settings::RESTART_EXIT_CODE, Ordering::Release);
+    end_title("auto restart", Box::new(|| {}));
 }
 
 pub(crate) fn module() -> HleModule {

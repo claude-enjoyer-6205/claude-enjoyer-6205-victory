@@ -88,3 +88,12 @@ codegen-units = 1
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The published binaries (`cargo build --profile dist -p launcher`): the
+# release build without debug information or symbols, so nothing of the
+# build machine (source and registry paths) ends up in them. Pair it with
+# `--remap-path-prefix` in RUSTFLAGS for the panic locations.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true

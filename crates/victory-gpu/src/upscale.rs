@@ -65,21 +65,45 @@ pub(crate) enum Upscaler {
     /// AMD's library for the title's frames (FSR 4 if it offers it), FSR 1
     /// to the window.
     Fsr4,
+    /// AMD's library asked for its FSR 3.1 for the title's frames (about
+    /// 1 ms of the card's time less than 4.1.2 a frame here, a little
+    /// softer), FSR 1 to the window.
+    Fsr31,
     /// A plain filter for the title's frames, FSR 1 to the window.
     Fsr1,
     Bilinear,
 }
 
+impl Upscaler {
+    /// Whether AMD's library upscales the title's frames.
+    pub(crate) fn amd(self) -> bool {
+        matches!(self, Upscaler::Fsr4 | Upscaler::Fsr31)
+    }
+}
+
 /// The `upscaler` setting.
 pub(crate) fn upscaler() -> Upscaler {
+    // Diagnostics: named in `VICTORY_AB`, `VICTORY_FSR_ALT` turns to
+    // `fsr3.1` in its phases, and `VICTORY_UPSCALER` changes between
+    // `fsr4` (off) and `fsr1` (on), while the title runs.
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_FSR_ALT") == Some(true) {
+        return Upscaler::Fsr31;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_UPSCALER") {
+        return if on { Upscaler::Fsr1 } else { Upscaler::Fsr4 };
+    }
     static SET: victory_settings::Cached = victory_settings::Cached::new();
     match SET.get("VICTORY_UPSCALER", |v| match v.map(str::trim) {
         Some("fsr1") => 1,
         Some("bilinear") => 2,
+        Some("fsr3.1") => 3,
         _ => 0,
     }) {
         1 => Upscaler::Fsr1,
         2 => Upscaler::Bilinear,
+        3 => Upscaler::Fsr31,
         _ => Upscaler::Fsr4,
     }
 }
@@ -1026,13 +1050,19 @@ fn contexts() -> std::sync::MutexGuard<'static, Vec<usize>> {
 
 /// An upscaler the title made.
 struct Context {
-    /// AMD's, if it runs. Made by [`title_create`] if the setting is
-    /// `fsr4` then, else by the first frame that wants it after the
-    /// setting turns to `fsr4` (under [`contexts`], one at a time).
+    /// AMD's for `fsr4`, if it runs. Made by [`title_create`] if the
+    /// setting is `fsr4` then, else by the first frame that wants it after
+    /// the setting turns to `fsr4` (under [`contexts`], one at a time).
     amd: Option<ffx::Upscaler>,
-    /// Whether AMD's upscaler was asked for once already (made or not):
-    /// a failure is not tried again every frame.
+    /// AMD's FSR 3.1 for `fsr3.1`, made the same way. Each has a history
+    /// of its own; a change between them starts a new one.
+    amd31: Option<ffx::Upscaler>,
+    /// Whether each was asked for once already (made or not): a failure
+    /// is not tried again every frame.
     tried: bool,
+    tried31: bool,
+    /// Whether the last frame of AMD's was FSR 3.1's.
+    ran31: bool,
     /// The title's create description, kept for that: the largest
     /// render size and the size shown.
     render: Size,
@@ -1092,11 +1122,34 @@ fn jitter(index: i32, phases: i32) -> [f32; 2] {
 /// AMD's upscaler for the sizes and flags of the title's create
 /// description, with the name of the version that runs; nothing (said in
 /// the log) if there is no library or it does not make one.
-fn make_amd(render: Size, shown: Size, flags: u32) -> Option<(ffx::Upscaler, String)> {
+/// The version is the setting's: `fsr3.1` asks for FSR 3.1; `fsr4` for
+/// the library's first choice, or `VICTORY_FSR_VERSION`'s.
+fn make_amd(render: Size, shown: Size, flags: u32, which: Upscaler) -> Option<(ffx::Upscaler, String)> {
+    let version = if which == Upscaler::Fsr31 { Some("3.1".to_owned()) } else { fsr_version() };
+    make_amd_of(render, shown, flags, version.as_deref())
+}
+
+/// `VICTORY_FSR_VERSION=<start of a version's name>` (`3.1`, `2.3`): the
+/// upscaler version of AMD's library that runs for the `fsr4` setting,
+/// not the library's first choice (FSR 4 where the card allows it). Read
+/// when an upscaler is made. Unset: the library's choice.
+fn fsr_version() -> Option<String> {
+    std::env::var("VICTORY_FSR_VERSION").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// [`make_amd`] with the version whose name starts with `version`, if the
+/// library offers one (else its first choice, said in the log).
+fn make_amd_of(render: Size, shown: Size, flags: u32, version: Option<&str>) -> Option<(ffx::Upscaler, String)> {
     let (api, host) = (ffx::api()?, host()?);
+    let picked = version.and_then(|want| {
+        let offered = api.versions(&host.device);
+        let found = offered.iter().find(|(_, name)| name.starts_with(want)).map(|(id, _)| *id);
+        tracing::info!(want, offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), found = found.is_some(), "an upscaler version asked for by name");
+        found
+    });
     // The flags are the SDK's on every console and card; its checking of
     // them is for a developer's build.
-    match api.upscaler(&host.device, render, shown, flags & 0x37f, None) {
+    match api.upscaler(&host.device, render, shown, flags & 0x37f, picked) {
         Ok(made) => Some(made),
         Err(code) => {
             tracing::warn!(code, "AMD's upscaler was not made; a filter of ours stands in");
@@ -1132,7 +1185,7 @@ pub unsafe fn title_create(context: *mut *mut c_void, desc: *mut Header) -> u32 
     };
     let (render, shown, flags) = (create.max_render_size, create.max_upscale_size, create.flags);
     let wanted = upscaler();
-    let amd = (wanted == Upscaler::Fsr4).then(|| make_amd(render, shown, flags)).flatten();
+    let amd = wanted.amd().then(|| make_amd(render, shown, flags, wanted)).flatten();
     let name = match &amd {
         Some((_, name)) => format!("FSR {name}"),
         None if wanted == Upscaler::Bilinear => "bilinear".to_owned(),
@@ -1147,9 +1200,15 @@ pub unsafe fn title_create(context: *mut *mut c_void, desc: *mut Header) -> u32 
         "the title's upscaler"
     );
     say(0, format!("{name} {}x{} to {}x{}", render.width, render.height, shown.width, shown.height));
+    let is31 = wanted == Upscaler::Fsr31;
+    let amd = amd.map(|(u, _)| u);
+    let (amd, amd31) = if is31 { (None, amd) } else { (amd, None) };
     let made = Box::new(Context {
-        amd: amd.map(|(u, _)| u),
+        amd,
+        amd31,
         tried: wanted == Upscaler::Fsr4,
+        tried31: is31,
+        ran31: is31,
         render,
         display: shown,
         flags,
@@ -1297,7 +1356,8 @@ pub unsafe fn title_query(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                     *q.output_count = 0;
                     return OK;
                 }
-                let amd = (upscaler() == Upscaler::Fsr4)
+                let amd = upscaler()
+                    .amd()
                     .then(|| Some(ffx::api()?.versions(&host()?.device)))
                     .flatten()
                     .unwrap_or_default();
@@ -1503,7 +1563,7 @@ pub unsafe fn title_dispatch(context: *mut *mut c_void, desc: *const Header) -> 
                         "the title's first frame to its upscaler"
                     );
                 }
-                if upscaler() == Upscaler::Fsr4 {
+                if upscaler().amd() {
                     // AMD's library loaded here on the title's thread, if it
                     // may be made below (once; a library already there or
                     // missing costs nothing).
@@ -1527,21 +1587,30 @@ pub unsafe fn title_dispatch(context: *mut *mut c_void, desc: *const Header) -> 
                     };
                     let wanted = upscaler();
                     let sizes = format!("{}x{} to {}x{}", ours.render.width, ours.render.height, ours.display.width, ours.display.height);
-                    if wanted == Upscaler::Fsr4 && ours.amd.is_none() && !std::mem::replace(&mut ours.tried, true) {
-                        // The setting turned to `fsr4` after the title made
-                        // its upscaler: AMD's made now, as the title's create
-                        // would have, under `contexts` (no two at once). Its
-                        // first frame starts a new history.
-                        match make_amd(ours.render, ours.display, ours.flags) {
+                    let is31 = wanted == Upscaler::Fsr31;
+                    let (slot, tried) =
+                        if is31 { (&mut ours.amd31, &mut ours.tried31) } else { (&mut ours.amd, &mut ours.tried) };
+                    if wanted.amd() && slot.is_none() && !std::mem::replace(tried, true) {
+                        // The setting turned to `fsr4` or `fsr3.1` after the
+                        // title made its upscaler: AMD's made now, as the
+                        // title's create would have, under `contexts` (no
+                        // two at once). Its first frame starts a new history.
+                        match make_amd(ours.render, ours.display, ours.flags, wanted) {
                             Some((made, name)) => {
                                 tracing::info!(runs = name, render = ?ours.render, to = ?ours.display, "AMD's upscaler made while the game runs");
-                                ours.amd = Some(made);
+                                *slot = Some(made);
                                 ours.plain = true;
                             }
                             None => tracing::warn!("AMD's upscaler could not be made while the game runs; the plain filter stays"),
                         }
                     }
-                    if let Some(amd) = ours.amd.as_mut().filter(|_| wanted == Upscaler::Fsr4) {
+                    if wanted.amd() && std::mem::replace(&mut ours.ran31, is31) != is31 {
+                        // A change between FSR 4 and FSR 3.1: each has a
+                        // history of its own, stale by now.
+                        ours.plain = true;
+                    }
+                    let amd = if is31 { ours.amd31.as_mut() } else { ours.amd.as_mut() };
+                    if let Some(amd) = amd.filter(|_| wanted.amd()) {
                         let (Some(depth), Some(motion)) = (handed(list, &frame.depth, READ), handed(list, &frame.motion_vectors, READ)) else {
                             return false;
                         };
@@ -1609,7 +1678,7 @@ pub unsafe fn title_dispatch(context: *mut *mut c_void, desc: *const Header) -> 
                         record(&host.device, &list.list, from, to, filter)
                     };
                     if recorded {
-                        if ours.amd.is_some() && !std::mem::replace(&mut ours.plain, true) {
+                        if (ours.amd.is_some() || ours.amd31.is_some()) && !std::mem::replace(&mut ours.plain, true) {
                             say(0, format!("a plain filter {sizes}"));
                         }
                         told.store(OK, Ordering::Relaxed);
@@ -1639,7 +1708,9 @@ pub unsafe fn title_dispatch(context: *mut *mut c_void, desc: *const Header) -> 
                     // SAFETY: a context alive, used by one thread at a
                     // time (under `contexts`).
                     let ours = &mut *(at as *mut Context);
-                    let Some(amd) = ours.amd.as_mut() else { return false };
+                    // (The one the frames go to: FSR 3.1's with `fsr3.1`.)
+                    let amd = if ours.ran31 { ours.amd31.as_mut() } else { ours.amd.as_mut() };
+                    let Some(amd) = amd else { return false };
                     let (Some(opaque), Some(pre), Some(out)) = (
                         handed(list, &mask.color_opaque_only, READ),
                         handed(list, &mask.color_pre_upscale, READ),
