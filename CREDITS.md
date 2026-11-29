@@ -157,9 +157,10 @@ are opt-in (`=1`): one combined A/B gave no gain on the test machine. None of it
 or copied; these were read in its source (commits 2b88c2e and 803a301) and
 written anew here:
 
-- **`VICTORY_MESH_ONE_DIM`** (on): mesh records of one dimension, (n, 0, 0),
-  run as (n, 1, 1) in both indirect clamps; they drew nothing before and the
-  title's beaches came out black (their source credits ReVIctory).
+- **`VICTORY_MESH_ONE_DIM`** (opt-in, `=1`): mesh records of one dimension,
+  (n, 0, 0), run as (n, 1, 1) in both indirect clamps (their source credits
+  ReVIctory with black beaches). Off by default here: on, characters' faces
+  came out as spiked, stretched triangles.
 - **`VICTORY_MAP_SAME`**: xmem's page changes pass over a page asked to show
   what it shows already.
 - **`VICTORY_CLAMP_FENCED`**: a batched indirect clamp opened right after the

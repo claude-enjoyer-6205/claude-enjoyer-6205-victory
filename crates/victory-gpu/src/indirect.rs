@@ -308,11 +308,13 @@ fn rest() -> u32 {
 }
 
 /// Whether a mesh record that asks for groups in x runs as (x, 1, 1),
-/// whatever its y and z hold (`VICTORY_MESH_ONE_DIM`; on, `0`: y and z kept
-/// as the record has them, at most 1, so (n, 0, 0) draws nothing). Idea from
-/// eikkapine/victory-amd (RAZDA4A-XEN dev), after ReVIctory.
+/// whatever its y and z hold (`VICTORY_MESH_ONE_DIM=1`; off by default: y and
+/// z kept as the record has them, at most 1, so (n, 0, 0) draws nothing). On,
+/// characters' faces came out as spiked, stretched triangles: some records
+/// with y or z 0 are meant to draw nothing. Idea from eikkapine/victory-amd
+/// (RAZDA4A-XEN dev), after ReVIctory.
 fn one_dim() -> u32 {
-    u32::from(std::env::var_os("VICTORY_MESH_ONE_DIM").is_none_or(|v| v != "0"))
+    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").is_ok_and(|v| v == "1"))
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it

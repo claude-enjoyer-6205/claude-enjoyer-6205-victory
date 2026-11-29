@@ -1,7 +1,7 @@
 [package]
 name = "launcher"
 description = "Victory Launcher by Claude Enjoyer: detects the machine, picks settings, builds and starts the runtime."
-version = "3.0.0"
+version = "3.1.0"
 edition.workspace = true
 # eframe 0.37 needs 1.95; the tree builds with 1.98.1 (rust-toolchain.toml).
 rust-version = "1.95"

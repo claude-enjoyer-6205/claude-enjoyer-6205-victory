@@ -1,10 +1,17 @@
 # Changelog
 
+## v3.1
+
+- **Characters' faces no longer turn into spiked triangles.** `VICTORY_MESH_ONE_DIM`
+  (new in v3.0) ran mesh records of one dimension, (n, 0, 0), as (n, 1, 1);
+  some of those are meant to draw nothing, and faces came out torn. It is off
+  by default now (`=1` turns it on, for the black beaches it was meant for).
+
 ## v3.0
 
 ### From eikkapine/victory-amd (RAZDA4A-XEN dev), written anew
 
-- **Beaches are no longer black** (`VICTORY_MESH_ONE_DIM`, on): mesh records
+- **Beaches are no longer black** (`VICTORY_MESH_ONE_DIM`; on in v3.0, off from v3.0.1): mesh records
   of one dimension, (n, 0, 0), run as (n, 1, 1) in the indirect clamps instead
   of drawing nothing.
 - Opt-in, no gain measured here (one combined in-process A/B: all on +0.8 ms,
