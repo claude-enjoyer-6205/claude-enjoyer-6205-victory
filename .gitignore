@@ -9,6 +9,8 @@
 
 # Build output
 /target/
+# (a symlink named target, too: a worktree that points its build output elsewhere)
+/target
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)

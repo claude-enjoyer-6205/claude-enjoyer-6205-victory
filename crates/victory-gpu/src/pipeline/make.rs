@@ -39,6 +39,10 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Its worker was lost to it ([`worker_lost`]): it will not be made.
+    lost: AtomicBool,
+    /// A thread makes it or has made it ([`Pending::make_with`]).
+    claimed: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -134,6 +138,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            claimed: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -146,8 +152,20 @@ impl Pending {
 
     fn make(&self) {
         self.make_with(|| {
+            // The host driver crashed on it before (`guard`): not again.
+            if super::guard::known(&self.key) {
+                tracing::warn!(
+                    shaders = ?self.shaders,
+                    "a pipeline the host driver crashed on is not made (driver-faults.txt beside the pipeline library): its draws or dispatches are dropped"
+                );
+                return None;
+            }
             let began = Instant::now();
+            let _ = super::guard::take();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            if let Some(fault) = super::guard::take() {
+                super::guard::remember(&self.key, &self.shaders, &fault.to_string());
+            }
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
@@ -157,7 +175,20 @@ impl Pending {
     /// pipeline (made `None`): the worker goes on with the next job and
     /// whoever waits for this one is woken, rather than the worker dying
     /// with the job never done.
+    ///
+    /// A second thread that arrives while the first makes it waits for the
+    /// first here, not inside `made`: a worker lost to the host driver's
+    /// compiler ([`worker_lost`]) never leaves that, and whoever waited in
+    /// it would wait for good.
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while self.made.get().is_none() && !self.lost.load(Ordering::Relaxed) {
+                held = done.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            return;
+        }
         self.made.get_or_init(|| match catch_unwind(AssertUnwindSafe(build)) {
             Ok(made) => made,
             Err(_) => {
@@ -230,6 +261,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.lost.load(Ordering::Relaxed) => {
+            Some(format!("lost to the driver's compiler {:?}", p.shaders))
+        }
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -322,7 +356,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
+    if p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         start(p, REQUESTED);
         let frame = crate::frame::current();
         wait(p, frame);
@@ -337,7 +371,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.lost.load(Ordering::Relaxed) {
         return false;
     }
     p.make();
@@ -409,7 +443,7 @@ fn wait_dispatch(p: &Pending, frame: u64, budget: Duration) {
     };
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         let rest = until.saturating_duration_since(Instant::now());
         if rest.is_zero() {
             break;
@@ -464,7 +498,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -665,33 +699,7 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .stack_size(victory_shader::emit::PIPELINE_STACK)
-                .spawn(move || {
-                    crate::cores::stay_off_submit_core();
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
+                .spawn(move || work(screens_only));
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "no pipeline worker");
             } else {
@@ -700,6 +708,85 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+/// A pipeline worker: makes what is queued, until the run ends
+/// (`screens_only`: passes over the screen alone).
+fn work(screens_only: bool) {
+    crate::cores::stay_off_submit_core();
+    // Below the title's own threads (loading, recording),
+    // and the streaming one, which is below normal itself
+    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+    super::wine::hook();
+    loop {
+        let p = next(screens_only);
+        MAKING_NOW.set(Some((p.clone(), screens_only)));
+        p.make();
+        MAKING_NOW.set(None);
+        if p.was_slow.load(Ordering::Relaxed) {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            queue.slow_now -= 1;
+            AVAILABLE.notify_all();
+        }
+        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+            drained();
+        } else {
+            super::library::save(false);
+        }
+    }
+}
+
+thread_local! {
+    /// The pipeline this worker is making, and whether the worker makes
+    /// passes over the screen alone.
+    static MAKING_NOW: std::cell::Cell<Option<(Arc<Pending>, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host driver's compiler crashed under this thread (Wine, see
+/// [`super::wine`]), which will not run again. If it is a worker making a
+/// pipeline: the pipeline counts as lost from now on (nothing waits for
+/// it, its draws are dropped), the name it holds in the library is let
+/// go, and another worker takes this one's place. False for any other
+/// thread.
+pub(super) fn worker_lost() -> bool {
+    let Ok(Some((p, screens_only))) = MAKING_NOW.try_with(std::cell::Cell::take) else {
+        return false;
+    };
+    p.lost.store(true, Ordering::Relaxed);
+    tracing::error!(
+        shaders = ?p.shaders,
+        "the host driver's compiler crashed making a pipeline: its draws are dropped, the run goes on",
+    );
+    super::guard::remember(&p.key, &p.shaders, "ended the process inside the driver (Wine)");
+    super::library::abandon();
+    {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    if p.was_slow.load(Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now -= 1;
+        AVAILABLE.notify_all();
+    }
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained();
+    }
+    let again = std::thread::Builder::new()
+        .name("victory-pipelines-again".into())
+        .stack_size(victory_shader::emit::PIPELINE_STACK)
+        .spawn(move || work(screens_only));
+    if let Err(e) = again {
+        tracing::warn!(error = %e, "no pipeline worker in place of the lost one");
+    }
+    true
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -768,6 +855,40 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A pipeline whose worker was lost to the driver's compiler is not
+    /// waited for (nor started again): its draws are dropped.
+    #[test]
+    fn a_lost_pipeline_is_not_waited_for() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.lost.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        assert!(ready(&p).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1), "a lost pipeline was waited for");
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "a lost pipeline was queued");
+    }
+
+    /// A thread that asks for a pipeline a lost worker was making comes
+    /// back without it (it waited inside the `OnceLock` before, for good).
+    #[test]
+    fn a_pipeline_being_made_by_a_lost_worker_is_not_waited_for() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        // (a worker claimed it and never came back)
+        p.claimed.store(true, Ordering::Relaxed);
+        let asked = {
+            let p = p.clone();
+            std::thread::spawn(move || now(&p))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        p.lost.store(true, Ordering::Relaxed);
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap();
+            done.notify_all();
+        }
+        assert!(!asked.join().unwrap());
+        assert!(!now(&p));
     }
 
     #[test]

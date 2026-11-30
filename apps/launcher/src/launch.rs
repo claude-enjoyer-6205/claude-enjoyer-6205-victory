@@ -161,7 +161,13 @@ fn exe_for(paths: &Paths, mode: Mode) -> Result<PathBuf> {
     }
 }
 
-pub fn plan(paths: &Paths, settings_text: &str, mode: Mode, radv: Option<&Path>) -> Result<Plan> {
+pub fn plan(
+    paths: &Paths,
+    settings_text: &str,
+    mode: Mode,
+    radv: Option<&Path>,
+    specs: &crate::detect::Specs,
+) -> Result<Plan> {
     let exe = exe_for(paths, mode)?;
     let game = paths.game.clone().context(
         "no dump folder: pick the folder holding game_scarlett_master.exe (System page)",
@@ -183,6 +189,7 @@ pub fn plan(paths: &Paths, settings_text: &str, mode: Mode, radv: Option<&Path>)
         settings_text,
         mode,
         radv,
+        specs,
         exe,
         game,
         diag_env,
@@ -197,6 +204,7 @@ fn platform_plan(
     settings_text: &str,
     mode: Mode,
     _radv: Option<&Path>,
+    _specs: &crate::detect::Specs,
     exe: PathBuf,
     game: PathBuf,
     diag_env: Vec<(String, String)>,
@@ -351,6 +359,7 @@ fn platform_plan(
     _settings_text: &str,
     mode: Mode,
     radv: Option<&Path>,
+    specs: &crate::detect::Specs,
     exe: PathBuf,
     game: PathBuf,
     diag_env: Vec<(String, String)>,
@@ -367,6 +376,26 @@ fn platform_plan(
     let mut env = vec![("VICTORY_EXE".to_owned(), exe.display().to_string())];
     if let Some(icd) = radv {
         env.push(("VICTORY_RADV_ICD".into(), icd.display().to_string()));
+    }
+    // What the card is, as the launcher found it (the driver's own word
+    // where vulkaninfo is there): play.sh keeps unified memory to APUs.
+    if let Some(gpu) = specs.gpu() {
+        let kind = match (gpu.vendor, gpu.kind) {
+            (crate::detect::Vendor::Amd, crate::detect::GpuKind::Integrated) => "amd-integrated",
+            (crate::detect::Vendor::Amd, crate::detect::GpuKind::Discrete) => "amd-discrete",
+            _ => "other",
+        };
+        if std::env::var_os("VICTORY_GPU_KIND").is_none() {
+            env.push(("VICTORY_GPU_KIND".into(), kind.into()));
+        }
+    }
+    // With an APU's graphics beside a discrete Radeon, the game goes to
+    // the discrete one (Mesa's device selection), unless you chose already.
+    if std::env::var_os("MESA_VK_DEVICE_SELECT").is_none()
+        && std::env::var_os("DRI_PRIME").is_none()
+        && let Some(select) = crate::support::device_select(specs)
+    {
+        env.push(("MESA_VK_DEVICE_SELECT".into(), select));
     }
     env.extend(diag_env);
     let mut args: Vec<OsString> = vec![script.into()];
@@ -400,17 +429,28 @@ pub enum Event {
 
 /// The running child, to stop it.
 #[derive(Clone, Default)]
-pub struct Handle(Arc<Mutex<Option<u32>>>);
+pub struct Handle(Arc<Mutex<Option<u32>>>, Arc<std::sync::atomic::AtomicBool>);
 
 impl Handle {
     pub fn running(&self) -> bool {
         self.0.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
+    /// Stop was asked for since the last [`Handle::clear_stopped`]: the run
+    /// ended by the user's hand, not by a crash.
+    pub fn stopped(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn clear_stopped(&self) {
+        self.1.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn stop(&self) {
         let Some(pid) = self.0.lock().ok().and_then(|g| *g) else {
             return;
         };
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(windows)]
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])

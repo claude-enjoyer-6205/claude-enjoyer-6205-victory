@@ -1,19 +1,23 @@
 //! From the machine to settings: a preset, a few overrides, and one line
 //! each on why.
 //!
-//! What drives it (measured on the runtime, docs/linux-optimizations.md):
+//! What drives it (measured on the runtime, docs/performance.md):
 //! - frames are CPU-bound by translation: more cores and faster cores help
 //!   most, so the tier comes from the processor;
 //! - `level_of_detail` 0.3 saves ~4 ms a frame, 0.5 ~2 ms;
 //! - unified memory helps a lot on AMD APUs, but only under Linux with the
-//!   patched RADV;
+//!   patched RADV; everywhere else title memory is copied (`support::unified`);
+//! - on a discrete card those copies cross the bus: on the one such card
+//!   measured (Radeon AI PRO R9700 with a Ryzen 7 9800X3D, stock Mesa) a
+//!   frame took ~50 ms, 22 of them reading back what shaders wrote;
 //! - frame generation doubles the frames shown and adds latency: worth it
 //!   from about 25 rendered frames a second.
 //!
 //! The presets themselves come from `victory_settings::PRESETS`: a preset
 //! added there (say `ultra_perf`) is used here as soon as it exists.
 
-use crate::detect::{GpuKind, Specs};
+use crate::detect::{GpuKind, Specs, Vendor};
+use crate::support::{self, Generation, Unified};
 use crate::profiles::{self, Profile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +88,7 @@ impl Recommendation {
 
 /// The reference point: Strix Halo (16 Zen 5 cores at 5.1 GHz) renders a
 /// frame of the test scene in ~44 ms at the defaults without the patched
-/// RADV, 39.5 ms with it (measured, docs/linux-optimizations.md).
+/// RADV, 39.5 ms with it (measured, docs/performance.md).
 const REFERENCE_INDEX: f32 = 20.4;
 const REFERENCE_MS: f32 = 44.0;
 
@@ -112,7 +116,7 @@ fn first_preset(names: &[&'static str]) -> &'static str {
 }
 
 /// A preset's value for a setting (or the setting's default).
-fn preset_value(preset: &str, key: &str) -> String {
+pub fn preset_value(preset: &str, key: &str) -> String {
     victory_settings::preset(preset)
         .and_then(|v| {
             v.iter()
@@ -183,7 +187,7 @@ fn deck_recommendation() -> Recommendation {
             ),
             highlight(
                 "unified_memory",
-                "auto: on a Deck it engages only with the patched RADV",
+                "auto: on a Deck it engages only with the patched RADV; title memory is copied without it",
             ),
             highlight("perf_graph", "the small overlay"),
         ],
@@ -249,10 +253,11 @@ pub fn recommend(specs: &Specs) -> Recommendation {
         });
     }
 
-    // Render resolution, from the screen.
+    // Render resolution, from the screen. 1080p is the size everything was
+    // measured at; nothing above it is recommended (a discrete card would
+    // have the room, but copies, not the card, are its limit).
     let gpu = specs.gpu();
-    let big_card =
-        gpu.is_some_and(|g| g.kind == GpuKind::Discrete && g.vram_mb.unwrap_or(0) >= 12 * 1024);
+    let discrete = gpu.is_some_and(|g| g.kind == GpuKind::Discrete);
     let (res, res_why) = if sh <= 800 {
         (
             "1280x720",
@@ -263,17 +268,10 @@ pub fn recommend(specs: &Specs) -> Recommendation {
             "1280x720",
             "weak CPU: render 720p, upscaled to the screen".to_owned(),
         )
-    } else if sh >= 1440 && big_card && tier == Tier::Strong {
-        (
-            "2560x1440",
-            format!("{sw}x{sh} screen and a discrete card with 12 GB+: render 1440p"),
-        )
     } else if sh >= 1440 {
         (
             "1920x1080",
-            format!(
-                "{sw}x{sh} screen: render 1080p (the tested size), upscaled; the card is the limit above it"
-            ),
+            format!("{sw}x{sh} screen: render 1080p (the tested size), upscaled to the screen"),
         )
     } else {
         ("1920x1080", format!("{sw}x{sh} screen: render 1080p"))
@@ -293,35 +291,53 @@ pub fn recommend(specs: &Specs) -> Recommendation {
                 .into(),
     });
 
-    // Unified memory.
-    let um = specs.amd_apu() && specs.os.is_linux() && specs.patched_radv.is_some();
-    let um_why = if um {
-        "AMD APU on Linux with the patched RADV: title memory read in place (a large win)"
-            .to_owned()
-    } else if !specs.os.is_linux() {
-        "off on Windows (it needs the patched Linux RADV)".to_owned()
-    } else if !specs.amd_apu() {
-        if gpu.is_some_and(|g| g.kind == GpuKind::Discrete) {
-            "off on a discrete card (its memory is not the processor's)".to_owned()
-        } else {
-            "off: not an AMD APU".to_owned()
-        }
-    } else {
-        "off: AMD APU, but the patched RADV is not built (tools/linux/build-radv-unified.sh)"
-            .to_owned()
+    // The upscaler's version. FSR 4 is made for RDNA 4; it was also run on
+    // RDNA 3.5 (Strix Halo, with Proton's FSR4_UPGRADE). On anything else
+    // FSR 3.1: lighter, and what AMD's library falls back to anyway where
+    // it does not offer FSR 4.
+    let generation = gpu.and_then(support::generation);
+    let (upscaler, upscaler_why) = match (gpu.map(|g| g.vendor), generation) {
+        (_, Some(Generation::Rdna4)) => ("fsr4", "RDNA 4: FSR 4".to_owned()),
+        (_, Some(Generation::Rdna35)) => (
+            "fsr4",
+            "RDNA 3.5: FSR 4 (tested on Strix Halo; fsr3.1 is ~1 ms cheaper)".to_owned(),
+        ),
+        (Some(Vendor::Amd), Some(g)) => (
+            "fsr3.1",
+            format!("{}: FSR 3.1 (FSR 4 is made for RDNA 4; lighter here)", g.name()),
+        ),
+        _ => (
+            "fsr3.1",
+            "FSR 3.1: AMD's library offers FSR 4 on its own RDNA 4 cards only".to_owned(),
+        ),
     };
     overrides.push(Choice {
+        key: "upscaler",
+        value: upscaler.into(),
+        why: upscaler_why,
+    });
+
+    // Unified memory: AMD APUs on Linux only, and decided at launch from
+    // what is built (`support::unified`, as tools/linux/play.sh). `auto`
+    // there, so a patched RADV built later is taken without a new setting;
+    // `off` everywhere else, where no setting could turn it on.
+    let (um_way, um_why) = support::unified(specs, "auto");
+    let um = um_way == Unified::DriverMapped;
+    let um_auto = specs.amd_apu() && specs.os.is_linux();
+    overrides.push(Choice {
         key: "unified_memory",
-        value: if um { "on" } else { "off" }.into(),
+        value: if um_auto { "auto" } else { "off" }.into(),
         why: um_why,
     });
 
     // Expected frame time, then frame generation.
     let mut expected_ms = base_ms * preset_factor(preset) - lod_saving(lod);
-    if big_card {
-        // The APU's card was ~80% busy at the reference; a big discrete
-        // card takes that share off the frame (a guess, not measured).
-        expected_ms *= 0.85;
+    if discrete {
+        // Measured on one discrete card (Radeon AI PRO R9700, Ryzen 7
+        // 9800X3D, stock Mesa): ~50 ms where the rule above gives 40. The
+        // card itself is fast (9 ms of the frame); copies to it and back
+        // over the bus are what a discrete card adds.
+        expected_ms *= 1.25;
     }
     if um {
         // Measured on Strix Halo: -4.5 ms against the shim path, more
@@ -400,7 +416,14 @@ pub mod fake {
             }],
             proton: Proton::default(),
             patched_radv: None,
+            uma_shim: false,
             fsr_libs: true,
+            memory: Memory {
+                available_mb: Some(ram_gb * 1024 * 3 / 4),
+                swap_mb: Some(8 * 1024),
+                swap_free_mb: Some(8 * 1024),
+            },
+            disks: Vec::new(),
         }
     }
 
@@ -421,6 +444,10 @@ pub mod fake {
                 kind: GpuKind::Integrated,
                 device_id: Some(0x163f),
                 vram_mb: Some(1024),
+                driver_name: Some("radv".into()),
+                driver_info: Some("Mesa 26.2.3".into()),
+                mesh_shaders: Some(true),
+                detail: Default::default(),
             },
             Os::SteamOs,
             (1280, 800, 60.0),
@@ -446,6 +473,10 @@ pub mod fake {
                 kind: GpuKind::Integrated,
                 device_id: Some(0x1586),
                 vram_mb: Some(512),
+                driver_name: Some("radv".into()),
+                driver_info: Some("Mesa 26.3.1".into()),
+                mesh_shaders: Some(true),
+                detail: Default::default(),
             },
             Os::Linux,
             (2560, 1600, 180.0),
@@ -471,10 +502,109 @@ pub mod fake {
                 kind: GpuKind::Discrete,
                 device_id: Some(0x7550),
                 vram_mb: Some(16 * 1024),
+                driver_name: None,
+                driver_info: None,
+                mesh_shaders: None,
+                detail: Default::default(),
             },
             Os::Windows,
             (2560, 1440, 165.0),
         )
+    }
+
+    /// The discrete card this release was run on: Radeon AI PRO R9700
+    /// (RDNA 4) with a Ryzen 7 9800X3D, Linux, stock Mesa.
+    pub fn r9700_linux() -> Specs {
+        let mut s = specs(
+            Cpu {
+                model: "AMD Ryzen 7 9800X3D 8-Core Processor".into(),
+                cores: 8,
+                threads: 16,
+                max_mhz: Some(5270),
+                l3_groups: Some(1),
+                l3_mb: Some(96),
+            },
+            64,
+            Gpu {
+                vendor: Vendor::Amd,
+                name: "AMD Radeon AI PRO R9700 (RADV GFX1201)".into(),
+                kind: GpuKind::Discrete,
+                device_id: Some(0x7551),
+                vram_mb: Some(32 * 1024),
+                driver_name: Some("radv".into()),
+                driver_info: Some("Mesa 26.2.3".into()),
+                mesh_shaders: Some(true),
+                detail: Default::default(),
+            },
+            Os::Linux,
+            (1920, 1080, 60.0),
+        );
+        s.proton.umu_run = Some("umu-run".into());
+        s
+    }
+
+    /// A card from before RDNA 2: not supported.
+    /// A low-spec Linux machine: 6-core CPU, 16 GB, an 8 GB RX 6600, little swap.
+    pub fn rx6600_16gb() -> Specs {
+        let mut s = r9700_linux();
+        s.cpu = Cpu {
+            model: "AMD Ryzen 5 5600".into(),
+            cores: 6,
+            threads: 12,
+            max_mhz: Some(4400),
+            l3_groups: Some(1),
+            l3_mb: Some(32),
+        };
+        s.ram_mb = 16 * 1024 - 400;
+        s.memory = Memory {
+            available_mb: Some(11 * 1024),
+            swap_mb: Some(4 * 1024),
+            swap_free_mb: Some(4 * 1024),
+        };
+        s.gpus[0] = Gpu {
+            vendor: Vendor::Amd,
+            name: "AMD Radeon RX 6600 (RADV NAVI23)".into(),
+            kind: GpuKind::Discrete,
+            device_id: Some(0x73ff),
+            vram_mb: Some(8 * 1024),
+            driver_name: Some("radv".into()),
+            driver_info: Some("Mesa 25.2.4".into()),
+            mesh_shaders: Some(true),
+            detail: GpuDetail {
+                vram_budget_mb: Some(7600),
+                vram_visible_mb: Some(256),
+                gtt_mb: Some(8 * 1024),
+                vulkan_api: Some((1, 4)),
+            },
+        };
+        s
+    }
+
+    /// Below the minimum: 12 GB and a 4 GB RX 6500 XT.
+    pub fn rx6500_12gb() -> Specs {
+        let mut s = rx6600_16gb();
+        s.ram_mb = 12 * 1024 - 400;
+        s.memory.available_mb = Some(8 * 1024);
+        s.gpus[0].name = "AMD Radeon RX 6500 XT (RADV NAVI24)".into();
+        s.gpus[0].device_id = Some(0x743f);
+        s.gpus[0].vram_mb = Some(4 * 1024);
+        s
+    }
+
+    pub fn rx580_linux() -> Specs {
+        let mut s = r9700_linux();
+        s.gpus[0] = Gpu {
+            vendor: Vendor::Amd,
+            name: "AMD Radeon RX 580 Series (RADV POLARIS10)".into(),
+            kind: GpuKind::Discrete,
+            device_id: Some(0x67df),
+            vram_mb: Some(8 * 1024),
+            driver_name: Some("radv".into()),
+            driver_info: Some("Mesa 26.2.3".into()),
+            mesh_shaders: Some(false),
+            detail: Default::default(),
+        };
+        s
     }
 
     /// By name, for `--sample`.
@@ -483,6 +613,10 @@ pub mod fake {
             "deck" => deck(),
             "strix-halo" => strix_halo(),
             "x3d-9070" => x3d_9070(),
+            "r9700" => r9700_linux(),
+            "rx6600-16gb" => rx6600_16gb(),
+            "rx6500-12gb" => rx6500_12gb(),
+            "rx580" => rx580_linux(),
             "laptop" => laptop_4core(),
             _ => return None,
         })
@@ -505,6 +639,10 @@ pub mod fake {
                 kind: GpuKind::Integrated,
                 device_id: Some(0x9a49),
                 vram_mb: Some(128),
+                driver_name: None,
+                driver_info: None,
+                mesh_shaders: None,
+                detail: Default::default(),
             },
             Os::Windows,
             (1920, 1080, 60.0),
@@ -562,32 +700,62 @@ mod tests {
         assert_eq!(r.preset, "balanced");
         assert_eq!(get(&r, "level_of_detail"), None);
         assert_eq!(get(&r, "render_resolution"), Some("1920x1080"));
-        assert_eq!(get(&r, "unified_memory"), Some("on"));
+        assert_eq!(get(&r, "unified_memory"), Some("auto"));
+        assert!(r.overrides.iter().any(|c| c.key == "unified_memory" && c.why.contains("patched RADV is built")));
+        assert_eq!(get(&r, "upscaler"), Some("fsr4"));
         assert_eq!(get(&r, "frame_generation"), Some("2x"));
         assert!(!r.deck_mode);
     }
 
     #[test]
-    fn strix_halo_without_patched_radv_keeps_unified_memory_off() {
+    fn strix_halo_without_patched_radv_falls_back_to_copies() {
         let mut s = fake::strix_halo();
         s.patched_radv = None;
         let r = recommend(&s);
-        assert_eq!(get(&r, "unified_memory"), Some("off"));
+        // auto: nothing to turn on, and the why line says it is copied.
+        assert_eq!(get(&r, "unified_memory"), Some("auto"));
         assert!(
             r.overrides
                 .iter()
-                .any(|c| c.key == "unified_memory" && c.why.contains("not built"))
+                .any(|c| c.key == "unified_memory" && c.why.contains("stock Mesa") && c.why.contains("copied"))
         );
+        // Without the driver's -4.5 ms.
+        assert!(r.expected_ms > recommend(&fake::strix_halo()).expected_ms + 4.0);
     }
 
     #[test]
-    fn x3d_with_9070_balanced_at_1440p_no_unified_memory() {
+    fn discrete_radeon_on_linux_copies_and_expects_what_was_measured() {
+        let r = recommend(&fake::r9700_linux());
+        assert_eq!(r.tier, Tier::Strong);
+        assert_eq!(get(&r, "unified_memory"), Some("off"));
+        assert!(r.overrides.iter().any(|c| c.key == "unified_memory" && c.why.contains("discrete")));
+        assert_eq!(get(&r, "upscaler"), Some("fsr4"));
+        assert_eq!(get(&r, "render_resolution"), Some("1920x1080"));
+        // ~50 ms measured: under 25 fps, so no frame generation by default.
+        assert!((r.expected_ms - 50.0).abs() < 4.0, "{}", r.expected_ms);
+        assert_eq!(get(&r, "frame_generation"), Some("none"));
+    }
+
+    #[test]
+    fn upscaler_follows_the_generation() {
+        let mut s = fake::r9700_linux();
+        s.gpus[0].name = "AMD Radeon RX 6700 XT (RADV NAVI22)".into();
+        s.gpus[0].device_id = Some(0x73df);
+        assert_eq!(get(&recommend(&s), "upscaler"), Some("fsr3.1"));
+        s.gpus[0].name = "AMD Radeon RX 7800 XT (RADV NAVI32)".into();
+        s.gpus[0].device_id = Some(0x747e);
+        assert_eq!(get(&recommend(&s), "upscaler"), Some("fsr3.1"));
+        assert_eq!(get(&recommend(&fake::laptop_4core()), "upscaler"), Some("fsr3.1"));
+    }
+
+    #[test]
+    fn x3d_with_9070_balanced_at_1080p_no_unified_memory() {
         let r = recommend(&fake::x3d_9070());
         assert_eq!(r.tier, Tier::Strong);
         assert_eq!(r.preset, "balanced");
-        assert_eq!(get(&r, "render_resolution"), Some("2560x1440"));
+        assert_eq!(get(&r, "render_resolution"), Some("1920x1080"));
         assert_eq!(get(&r, "unified_memory"), Some("off"));
-        assert_eq!(get(&r, "frame_generation"), Some("2x"));
+        assert_eq!(get(&r, "upscaler"), Some("fsr4"));
     }
 
     #[test]
@@ -632,6 +800,8 @@ mod tests {
             fake::strix_halo(),
             fake::x3d_9070(),
             fake::laptop_4core(),
+            fake::r9700_linux(),
+            fake::rx580_linux(),
         ] {
             let r = recommend(&s);
             for (key, value) in r.pairs() {

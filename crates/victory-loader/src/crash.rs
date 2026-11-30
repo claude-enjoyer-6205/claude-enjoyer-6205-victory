@@ -30,7 +30,9 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
     VirtualQuery,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, GetCurrentThreadStackLimits,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -112,6 +114,18 @@ fn title_output() -> String {
         return String::new();
     };
     said.iter().map(|l| format!("  title said: {l}\n")).collect()
+}
+
+/// Says what the current thread is doing, if it is something a crash report
+/// should name ([`describe_threads_with`]).
+static DOING: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Crash reports name their thread, and what `doing` says it was doing (a
+/// host pipeline being made in the GPU driver, with its shaders): the stack
+/// of a fault inside the driver names only the driver. `doing` is called on
+/// the faulting thread, inside the exception: it must not wait for a lock.
+pub fn describe_threads_with(doing: fn() -> Option<String>) {
+    let _ = DOING.set(doing);
 }
 
 /// Installs the handlers; call once before running title code.
@@ -602,6 +616,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    // SAFETY: a plain query.
+    let thread = unsafe { GetCurrentThreadId() };
+    match DOING.get().and_then(|doing| doing()) {
+        Some(doing) => line(format!("  thread {thread}: {doing}")),
+        None => line(format!("  thread {thread}")),
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,

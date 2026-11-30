@@ -999,6 +999,125 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// The compare that brings the pieces it flags down with it
+    /// (`crate::host::CARD_GATHER`, `VICTORY_CARD_GATHER`), on the software
+    /// adapter: it flags and stores as the plain compare does; each piece
+    /// flagged is in a slot, whole, with its dword noted; a piece flagged
+    /// with no slot left is counted and not copied; and a copy that does not
+    /// start on a piece comes down from its first hashed byte.
+    #[test]
+    fn warp_card_gather_brings_down_the_pieces_it_flags() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let gather = compile_cs(&warp.device, crate::host::CARD_GATHER).expect("the gathering compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 4;
+        // (As `host::gather` lays it out.)
+        const TABLE: usize = 64;
+        const DATA: usize = 64 << 10;
+        const SLOT: usize = (64 << 10) + 64;
+        const SLOTS: usize = 3;
+        // The copy starts 0x1f08 bytes into its first piece and ends before
+        // the end of its last: pieces of other lengths at both ends.
+        let skew = 0x1f08usize;
+        let size = PIECE * PIECES as usize - skew - 0x3000;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer((PIECE * PIECES as usize) as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_down, down_ptr, down_gpu) = warp.shared_buffer((DATA + SLOTS * SLOT) as u64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        // What the shader hashes and copies of a piece (`CARD_COMPARE`).
+        let hashed = |piece: usize| {
+            let lo = (piece * PIECE).saturating_sub(skew);
+            let hi = ((piece + 1) * PIECE - skew).min(size);
+            (lo & !15, (hi + 15) & !15)
+        };
+        // One pass over the pieces, the results from dword 5 on: the flags,
+        // the count of pieces flagged while gathering, the dwords noted.
+        let run = |warp: &mut WarpHarness, mode: u32, room: u32| -> ([u32; 4], u32, Vec<u32>) {
+            // SAFETY: our open list, live buffers, the shader's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                for piece in 0..PIECES as usize {
+                    differs_ptr.cast::<u32>().add(5 + piece).write_volatile(7);
+                }
+                std::ptr::write_bytes(down_ptr, 0xee, DATA + SLOTS * SLOT);
+                down_ptr.cast::<u32>().write_volatile(0);
+                warp.list.SetComputeRootSignature(&gather.root);
+                warp.list.SetPipelineState(&gather.pso);
+                let constants = [0u32, skew as u32, size as u32, PIECES, 5 * 4, mode | (room << 8)];
+                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, down_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            unsafe {
+                let flags = [0, 1, 2, 3].map(|piece| differs_ptr.cast::<u32>().add(5 + piece).read_volatile());
+                let count = down_ptr.cast::<u32>().read_volatile();
+                let noted = (0..(count as usize).min(room as usize)).map(|s| down_ptr.add(TABLE).cast::<u32>().add(s).read_volatile()).collect();
+                (if mode == 0 { flags } else { flags.map(|d| d & 1) }, count, noted)
+            }
+        };
+        // The slot that holds the piece of dword `dword`, against the card's
+        // side as it is now.
+        let check = |noted: &[u32], dword: u32| {
+            let slot = noted.iter().position(|&d| d == dword).unwrap_or_else(|| panic!("dword {dword} has no slot: {noted:?}"));
+            let (lo, hi) = hashed(dword as usize - 5);
+            // SAFETY: inside the mappings.
+            let (down, now) = unsafe {
+                (
+                    std::slice::from_raw_parts(down_ptr.add(DATA + slot * SLOT).cast_const(), hi - lo),
+                    std::slice::from_raw_parts(now_ptr.add(lo).cast_const(), hi - lo),
+                )
+            };
+            assert!(down == now, "piece of dword {dword}: slot {slot} does not hold its bytes");
+            // (Nothing past the piece.)
+            // SAFETY: inside the mapping.
+            assert_eq!(unsafe { down_ptr.add(DATA + slot * SLOT + (hi - lo)).read_volatile() }, 0xee);
+        };
+        // SAFETY (each): inside the mapping.
+        let flip = |at: usize| unsafe { now_ptr.add(at).write_volatile(now_ptr.add(at).read_volatile() ^ 0x40) };
+        // The hashes stored; nothing flagged, nothing gathered, also when asked.
+        assert_eq!(run(&mut warp, 0, 3), ([7, 7, 7, 7], 0, vec![]));
+        assert_eq!(run(&mut warp, 2, 3), ([0, 0, 0, 0], 0, vec![]));
+        // A change in the first piece (shorter: the copy starts in it) and
+        // one in the last (shorter: the copy ends in it): both come down.
+        flip(100);
+        flip(size - 5);
+        let (flags, count, mut noted) = run(&mut warp, 2, 3);
+        assert_eq!((flags, count), ([1, 0, 0, 1], 2));
+        check(&noted, 5);
+        check(&noted, 8);
+        noted.sort_unstable();
+        assert_eq!(noted, [5, 8]);
+        // Stored with 2: not flagged again.
+        assert_eq!(run(&mut warp, 2, 3), ([0, 0, 0, 0], 0, vec![]));
+        // Three pieces changed and room for one: all flagged and counted,
+        // one brought down, whole.
+        flip(100);
+        flip(PIECE + 9);
+        flip(2 * PIECE + 77);
+        let (flags, count, noted) = run(&mut warp, 2, 1);
+        assert_eq!((flags, count, noted.len()), ([1, 1, 1, 0], 3, 1));
+        check(&noted, noted[0]);
+        // Asked not to gather (no slots): flagged as ever, nothing counted.
+        flip(PIECE + 9);
+        assert_eq!(run(&mut warp, 2, 0), ([0, 1, 0, 0], 0, vec![]));
+        // Told 1 (the hashes stay): flagged each time, and brought down.
+        flip(PIECE + 9);
+        let (flags, count, noted) = run(&mut warp, 1, 3);
+        assert_eq!((flags, count), ([0, 1, 0, 0], 1));
+        check(&noted, 6);
+        assert_eq!(run(&mut warp, 1, 3).0, [0, 1, 0, 0]);
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another

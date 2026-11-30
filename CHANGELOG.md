@@ -1,5 +1,228 @@
 # Changelog
 
+## v4.0
+
+Any AMD card of RDNA 2 or newer on any mainstream Linux, with the
+distribution's Mesa and a stock GE-Proton; APUs and discrete cards alike.
+The shader cache's key did not change: shaders warmed for v2.0 and v3.x are
+still good. Launcher 4.0.0.
+
+### Verified
+
+Five minutes and more at the fixed scene (a waterfront in the city at
+night, a still camera; 1080p, Series S profile), no crash, no device loss.
+The frame times are of rendered frames:
+
+| Machine | Driver, Proton, unified memory | To the world | A frame (median) |
+|---|---|---|---|
+| AMD Strix Halo APU (RDNA 3.5), the development setup | patched RADV 26.3 (driver-mapped unified memory), GE-Proton11-14 with a wineserver patch; 4x frame generation on | 61 s | 41 ms settled, 42.8 ms median over 5.5 min (85 to 100 frames shown a second) |
+| The same APU, the public path | the launcher alone in a folder, its built-in play.sh, the system's Mesa 26.3.1, GE-Proton11-15 unpatched; `unified_memory = auto` fell back to copies | 61 s (81 s the first time, in a new prefix) | 51 ms settled, 52.7 ms median over 5.5 min (60.7 ms before `VICTORY_CARD_GATHER`) |
+| The APU, 3x frame generation | the development setup | 60 s | 45.1 ms rendered, 58 to 66 frames shown a second, 17 ms apart with a spread of 0.6 ms |
+| Radeon RX 7900 XTX (RDNA 3, discrete, 24 GB) with a Ryzen 7 7800X3D, Linux Mint 22.3, the public path | the same launcher (it chose FSR 3.1 and unified memory off), Mesa 26.2.3, GE-Proton11-15 unpatched; `VICTORY_CARD_GATHER` on | 96 s | 50 to 51 ms settled, 54.4 ms median over 7 min (18 frames a second), no failed read; the card 65 % busy, up to 10.6 GB of its memory in use. The launcher had expected 52 ms |
+| Radeon AI PRO R9700 (RDNA 4, discrete, 32 GB) with a Ryzen 7 9800X3D, Linux Mint 22.3, the public path | the same launcher, Mesa 26.2.3, GE-Proton11-15 unpatched, a new prefix; unified memory off (a discrete card) | 95 s | **on the build before the last merges** (without `VICTORY_CARD_GATHER`, the presets, the pacer fix): 49.4 ms median over 7 min, the card 60 % busy, up to 10.6 GB of its memory in use. With the gather 41 to 42 ms there, measured with the development launcher. The release build itself was not run on this card again (the machine was not available) |
+
+Also played on the RX 7900 XTX machine through the same launcher, with a
+save of the maintainer's own and the settings the launcher chose (a new
+prefix made by that start): seven minutes in the world, 45.9 ms a frame
+median (37 to 67 ms from the 10th to the 90th percentile, moving about),
+no error line, no failed read.
+
+Not run: RDNA 2 cards, Valve's own Proton builds, a Mesa older
+than 26.2, Windows. The runtime's `VICTORY_UMA=auto` guard was run on both
+machines (the APU with the shim: on; the R9700 with the shim: off).
+
+### Compatibility
+
+- **Unified memory is taken only where it works** (`tools/linux/play.sh`,
+  `apps/launcher/src/support.rs`). An AMD APU with the patched RADV built:
+  driver-mapped, by itself with `unified_memory = auto` (the default; v3
+  needed `on`). An APU on a stock driver: title memory is copied, and the
+  script says the patched driver is optional. A discrete card, or another
+  vendor's: copied, always; `unified_memory = on`, `VICTORY_UMA` and
+  `VICTORY_UNIFIED` are ignored there with a line saying so (both switches
+  are exported as 0; `VICTORY_UNIFIED_FORCE=1` is for experiments). The
+  card's kind comes from the launcher (`VICTORY_GPU_KIND`) or, for the
+  script alone, from the kernel's PCI ids. The way taken and the reason are
+  the script's first line and in the launcher's Detected list.
+- **The runtime's own `VICTORY_UMA=auto` never turns on on a discrete
+  card.** It went on by itself whenever the uma shim was loaded into the
+  process, whatever the card: on a Radeon AI PRO R9700 that gave 460 ms a
+  frame (2 frames a second) with the card 9 % busy. Now `auto` is off when
+  the Vulkan driver says the card is a discrete one, and a level asked for
+  by number there (`VICTORY_UMA=1`/`2`) is warned of in capitals. The
+  launch script of this release never loads the shim there in the first
+  place.
+- **The launcher's support check.** The card's generation from its PCI id
+  or name (RADV chip names and sold names), the Vulkan driver and version
+  from `vulkaninfo --summary`, mesh shaders from `vulkaninfo`. AMD before
+  RDNA 2, a driver without `VK_EXT_mesh_shader`, or a Mesa older than the
+  first with mesh shaders for the card (23.0 on RDNA 2, 23.1 on RDNA 3,
+  25.0 on RDNA 4): **not supported**, said on the Play page and by
+  `--auto`, which then does not start without `--force`. Unknown AMD
+  cards, NVIDIA and Intel: "untested", and started. Notes for a Mesa older
+  than 26.1, a driver that is not RADV, little memory, a small card.
+- **The runtime says it too**: a host without mesh shaders at shader model
+  6.6 gets `THIS GRAPHICS CARD OR DRIVER IS NOT SUPPORTED` in the log at
+  the start, where before every mesh pipeline was refused one by one.
+- **Recommendations for discrete cards**: `unified_memory = off`;
+  `upscaler = fsr4` on RDNA 4 and RDNA 3.5, `fsr3.1` on RDNA 2, RDNA 3 and
+  other vendors (AMD's library falls back to 3.1 by itself where it does
+  not offer FSR 4); 1080p rendered on every screen (the 1440p rule for big
+  cards is gone: copies, not the card, are a discrete card's limit); the
+  expected frame time times 1.25 on a discrete card instead of 0.85, from
+  the one measured, so frame generation is recommended only from about 25
+  rendered frames a second. With an APU's graphics beside a discrete
+  Radeon the game is sent to the discrete card (`MESA_VK_DEVICE_SELECT`).
+- **The launch script on other systems**: without a systemd user session
+  the game is started without the memory cap (before, it was not started);
+  the cap leaves 3 GB instead of 6 on machines of 13 to 24 GB.
+
+### Performance
+
+- **Discrete cards, and APUs without unified memory: what shaders wrote
+  comes down with its submission** (`VICTORY_CARD_GATHER`; on by itself
+  where title memory is copied, off with unified memory; `=1`/`=0` force;
+  94 slots a submission). The pass that flags changed pieces also copies
+  them into a buffer the CPU reads when the submission lands, where before
+  a list of its own fetched them and was waited for behind everything sent
+  meanwhile (19 to 23 ms a frame for about 5 MB). Radeon AI PRO R9700:
+  47.9 and 48.2 → 42.0 and 40.7 ms a frame (−13 %); the APU without
+  unified memory: 54.2 and 56.5 → 47.7 to 48.8 ms; the picture the same
+  ([docs/discrete-copies.md](docs/discrete-copies.md), with what was tried
+  beside it and left).
+- **Loading screens are no longer held by the frame pacer**
+  (`VICTORY_LINE_PACE_MEAN=bounded`, the default): its mean of the times
+  between presents learned its own holds and kept a loading screen at 4 to
+  10 frames a second. Start to the world 40.4 → 35.5 s over eight runs;
+  pacing in the world unchanged.
+- **2x frame generation by the ready clock** (`VICTORY_FRAME_GEN_READY_CLOCK`,
+  now on; `=0` as before): shown frames 46 to 48 a second for 23 to 24
+  rendered, the spread between them 0.9 ms against 2 to 4 ms.
+
+### New
+
+- **Presets**: `original_s` and `original_x` (every game setting the
+  game's own, on its Series S and its Series X path), `max_perf`
+  (`ultra_perf` and every advanced game setting that draws less at its
+  lowest), `max_fps` (lower still: render scale 0.5, the cheapest of ray
+  tracing). A preset that raised every quality (`max_quality`) was tried and
+  left out: the game stopped at its start in two of five tries with it; a
+  file's `max_quality` reads as `balanced`. A preset set in the environment now holds for the run.
+  What a preset changes is mostly the picture: on the test machine every
+  preset renders the test scenes in 36 to 38 ms, since the card is busy 2
+  to 3 ms of it; the lower ones gain where the card is the limit
+  ([docs/settings.md](docs/settings.md#presets)).
+- **"Game settings (advanced)"**: 99 more of the game's own settings in the
+  menu (lighting, shadows, textures, level of detail, hair, decals, water
+  and more), written into the game before it applies its settings.
+- **Series S overrides and the Console path.** The game asks whether it
+  runs on a Series S at 70 places; a few of those lower a quality whatever
+  the settings say. Each of those can be switched to the Series X branch
+  by itself (`seriess_*`, off by default), and `console_path` names the
+  path as one setting (`series_s`, `series_x`, `x_with_fsr`). **The Series
+  X path with `frame_generation = 4x` is not recommended**: a test machine
+  went offline with that pair, and it is under investigation.
+- **The launcher's low-spec safety**: rules for little memory, small
+  cards and paths known to fail that change the recommendation, each with
+  its reason and a tick box; a hard minimum below which Play asks "Start
+  anyway?" (`--auto` exits with code 2 unless `--force`); a run that ended
+  in a crash or never reached the world is recognised and **Play in Safe
+  mode** offered (every setting at its default, preset `max_perf`, no
+  frame generation, no unified memory, FSR 3.1); and a check of the dump
+  that ships nothing about the game's files: the two entry files must be
+  there and not empty, the first run that goes well notes your own dump's
+  names and sizes in your data folder, and later starts say which file is
+  missing, cut short or sparse ([docs/launcher.md](docs/launcher.md)).
+- **"Game files damaged or incomplete."** A DirectStorage request whose
+  bytes cannot be read from a game file or do not decode writes an error
+  line naming the file and offset, and shows a notice in red on the screen
+  for 45 s (also with the overlay off). The title otherwise crashes at
+  some unrelated place a moment later.
+- **Frame generation 3x and 4x** (Frame generation, live). AMD's frame
+  generation makes the frame halfway between two of the title's and no
+  other; the frames at a quarter and three quarters (4x) or a third and
+  two thirds (3x) are ours, read along the title's motion vectors and
+  paced by our clock. A picture is used for a pixel only where it shows
+  the pixel's own thing, so the ground beside a figure that stays
+  mid-screen while the camera turns is not filled with a second figure
+  (checked in game at 4x: 16 of 16 turning frames had the double before, 0
+  of 16 after; the frame rate the same). At the fixed scene on the APU:
+  about 49 frames shown a second at 2x, 70 to 73 at 3x, 91 to 97 at 4x,
+  for 23 to 25 rendered. A thin ragged fringe can show on the leading edge
+  of a moving figure. 2x is unchanged. `1x` (pacing alone, nothing made)
+  is gone: a file's `1x` reads as `none`.
+- **The launcher updates itself** (`apps/launcher/src/update.rs`,
+  [docs/launcher.md](docs/launcher.md#updates)). At start, at most once a
+  day, the window's launcher asks GitHub for the newest release of the
+  public repository (a plain request: a `VIctory-Launcher/<version>`
+  User-Agent, no cookie, no token); a newer one is offered with its notes.
+  **Update now** downloads the archive for the system and `SHA256SUMS` over
+  HTTPS, refuses anything whose SHA-256 is not listed, and puts the new
+  launcher in place of the old, which is kept as `.old`
+  (`--rollback-update`). Also `--check-update` and `--update` without a
+  window; `--auto` never asks the network. Not in place for a launcher in
+  a system folder, a sandbox or a source tree: there it shows the download
+  link. `update_check = false` in `launcher.toml` turns the daily check
+  off. New dependencies of the launcher only: ureq with rustls and ring
+  (no OpenSSL), serde_json, sha2, semver, flate2, tar, zip.
+- **A fault inside the host driver while it makes a pipeline costs the
+  pipeline, not the run** (`VICTORY_DRIVER_GUARD`, on; `=0` as before).
+  Windows: the pipeline library's loads and creations run inside a
+  structured exception frame of ours; an access violation, illegal
+  instruction, division or stack overflow in the driver comes back as an
+  error, the pipeline is refused and its draws or dispatches dropped, the
+  shaders are saved to `driver-faults/` beside the pipeline library and
+  the pipeline is listed in `driver-faults.txt` with the driver's version,
+  so later runs do not hand it to the same driver again. Under Wine the
+  same for a compiler crash inside a Unix call (adapted from
+  Marvisak/VIctory #2401). Crash reports name the pipeline being made, and
+  the log says the card, driver version and Windows build (`host GPU`).
+  Written for the RX 9070 crash in AMD's `amdxc64.dll` 1.6 s after the
+  start; tested by its unit tests under Wine and by the runs above (no
+  change in frame time), not on a machine whose driver crashes.
+
+### Fixed
+
+- **A first run on a new Wine prefix starts** (`tools/linux/play.sh`). The
+  script installed the Windows `d3dcompiler_47.dll` with `cp -u`, which
+  copies only when the source is newer; in a prefix just made, Wine's own
+  file is the newer one, so nothing was copied, and with the override to
+  the native DLL the runtime (which imports it) then ended at once with an
+  empty log. Found on the first run with a stock Proton and a new prefix;
+  earlier releases worked only on a prefix that already had the DLL. It is
+  now copied whenever the prefix's file differs, and without the DLL the
+  override is not set and a line says what will be missing.
+- **Presets take effect again.** The level of detail takes the title's own
+  distance (1004 on this dump, not only 1000), so `performance` and
+  `ultra_perf` reach the game; the menu asks to restart when a restart-only
+  setting was changed; a settings file edited while the game runs logs each
+  setting it changed.
+- **Characters' faces and arms no longer come out as a pale mask or blocks
+  of colour**, and characters keep their tattoos, make-up and marks
+  (`VICTORY_OWN_UPLOADS_LATE`, on). The title bakes a character's
+  decorations on the card and copies the result into a texture of its own;
+  an upload of that texture from title memory, recorded on another list
+  before the copy, ran over it when submitted behind it. Such an upload is
+  now left to its list's submission, where the order is known, and not made
+  once a copy into the texture was recorded. In one run of the test scene
+  13 of 21 such textures had been overwritten. Also from the hunt: a
+  bake's source placed nowhere no longer reads the texture its slot held
+  before (`VICTORY_BAKE_NO_MEMORY`, on), and each bake can log its sources
+  (`VICTORY_BAKE_LOG`, on) ([docs/visual-fixes.md](docs/visual-fixes.md)).
+
+### Known issues
+
+- **Discrete cards: copies are still much of the frame.** After
+  `VICTORY_CARD_GATHER`, a 41 ms frame on the Radeon AI PRO R9700 still
+  has about 7 ms of reading back and 10 ms of copying title memory to the
+  card; the card is busy about 70 % of the time
+  ([docs/discrete-copies.md](docs/discrete-copies.md), "After it").
+- **Series X path with 4x frame generation: not recommended**, under
+  investigation (above). The Series S path is the tested one.
+- Presets mostly change the look on machines bound by the processor.
+- 3x and 4x frame generation were not looked at with vsync or HDR.
+- RDNA 2 is supported by rule, not by a run.
+
 ## v3.1
 
 - **Characters' faces no longer turn into spiked triangles.** `VICTORY_MESH_ONE_DIM`

@@ -295,10 +295,36 @@ pub(crate) mod uma {
                 }
                 None | Some("" | "auto") => {
                     let shim = super::shim::counts().is_some();
-                    tracing::info!(shim, "unified memory (VICTORY_UMA) auto: {}", if shim { "on, level 2" } else { "off, no uma shim in this process" });
-                    if shim { 2 } else { 0 }
+                    // Never by itself on a discrete card, shim or not: its
+                    // memory is not the processor's, and what is imported
+                    // there is copied over the bus (460 ms a frame, seen).
+                    let discrete = shim && crate::um::discrete_card();
+                    tracing::info!(
+                        shim,
+                        discrete,
+                        "unified memory (VICTORY_UMA) auto: {}",
+                        if discrete {
+                            "off, the card is a discrete one (unified memory is for APUs)"
+                        } else if shim {
+                            "on, level 2"
+                        } else {
+                            "off, no uma shim in this process"
+                        }
+                    );
+                    if shim && !discrete { 2 } else { 0 }
                 }
-                Some(v) => v.parse().unwrap_or(0),
+                Some(v) => {
+                    let level: u8 = v.parse().unwrap_or(0);
+                    if level > 0 && crate::um::discrete_card() {
+                        tracing::warn!(
+                            level,
+                            "VICTORY_UMA IS ON ON A DISCRETE CARD: unified memory is for APUs; on a card with memory of its own \
+                             every page is copied over the bus and frames take several times as long. Set VICTORY_UMA=0 \
+                             (unified_memory = off)"
+                        );
+                    }
+                    level
+                }
             };
             if level > 0 {
                 tracing::info!(level, chunk_mb = chunk() >> 20, "unified memory: the page pool in windows of our own (VICTORY_UMA)");

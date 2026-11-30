@@ -3,12 +3,32 @@
 `victory.exe` is a Windows program. On Linux it runs under Proton: Wine
 provides the Windows interfaces, vkd3d-proton turns Direct3D 12 into Vulkan,
 and the Vulkan driver does the rest. This fork is developed that way on an
-AMD APU with unified memory and Mesa's RADV driver. Other cards and drivers
-should work but are untested here.
+AMD APU and, from v4.0, also run on a discrete Radeon (RDNA 4) with a stock
+distribution Mesa and a stock GE-Proton. Nothing in it needs a patched
+driver or a patched Proton; both are optional speed-ups (below).
 
-`tools/linux/play.sh` does everything below. It is short; read it. The
-script has had little testing itself: the steps are the ones a working
-setup uses.
+`tools/linux/play.sh` does everything below. It is short; read it.
+
+## Supported cards and drivers
+
+| | |
+|---|---|
+| AMD RDNA 2, 3, 3.5 and 4 (Radeon RX 6000, 7000, 9000; Steam Deck; Ryzen 6000 and newer graphics), APUs and discrete cards | supported. Run on RDNA 3 (a discrete RX 7900 XTX), RDNA 3.5 (an APU) and RDNA 4 (a discrete AI PRO R9700); RDNA 2 uses the same driver paths but nobody has run it here |
+| AMD before RDNA 2 (RX 5000, RX 500/400, Vega, the Vega graphics of Ryzen 2000 to 5000 APUs) | **not supported**: no mesh shaders, which the game's geometry needs. The launcher says so instead of starting; the runtime's log says `THIS GRAPHICS CARD OR DRIVER IS NOT SUPPORTED` |
+| NVIDIA, Intel | not tested by this fork (the launcher says "untested" and starts) |
+
+| | Minimum | Tested |
+|---|---|---|
+| Mesa (RADV) | the first with mesh shaders (`VK_EXT_mesh_shader`) on by default for the card, from Mesa's release notes: **23.0** on RDNA 2, **23.1** on RDNA 3, **25.0** on RDNA 4 (the first that runs those cards at all). vkd3d-proton itself needs Vulkan 1.3 (Mesa 22.0) | **26.2 and 26.3** only. vkd3d-proton recommends 26.1 or newer for RADV: on an older Mesa, update it first if something does not start or draws wrongly |
+| Proton | not established. FSR 4 needs a Proton whose vkd3d-proton is 3.0 or newer | GE-Proton11-15 unpatched, as umu-run downloads it (and a GE-Proton11-14 with a wineserver patch, on the development machine) |
+| Kernel | one whose amdgpu runs your card | 7.2 and 7.3 |
+
+The minimums are where the features the runtime asks for appear, not
+versions that were run: nothing older than Mesa 26.2 was tried.
+
+AMDVLK and the closed Vulkan driver are not tested; use RADV. The launcher
+reads the driver and its version from `vulkaninfo` (the `vulkan-tools`
+package) and says what it found: `victory-launcher --auto --dry-run`.
 
 ## What you need
 
@@ -16,7 +36,10 @@ setup uses.
 - Your own dump of the title, in a folder whose path has no spaces.
 - [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher)
   (`umu-run`). It downloads a recent GE-Proton by itself.
-- A Vulkan driver with mesh shaders (Mesa RADV on AMD).
+- A Vulkan driver with mesh shaders (Mesa RADV on AMD; the table above).
+- 16 GB of memory at least (32 GB on an APU, whose card shares it), and a
+  discrete card with 8 GB or more of its own (3 to 10.6 GB were in use at
+  1080p on the 32 GB card tested; no smaller card was run).
 - `d3dcompiler_47.dll` from Windows 10 or 11 (64-bit, from `System32`). The
   runtime compiles a few helper shaders of its own with it, and Wine's
   built-in one cannot. Copy it to
@@ -113,14 +136,21 @@ Opt-ins you export yourself: `VICTORY_ALLOC=mimalloc`,
 
 **The settings file.** The script reads three lines of `settings.cfg`
 itself, because they are decided before the runtime starts:
-`unified_memory` (off unless `on`: neither kind below without it), `skip_intro` (on: the intro
+`unified_memory` (below: only ever on an AMD APU, and only where what it needs is built), `skip_intro` (on: the intro
 films are skipped with `-skipToIIS` and the first screen's A is pressed;
 `VICTORY_SKIP_INTRO=0` for one run) and `upscale_mode` (`quality` runs the
 title as a Series X; `VICTORY_CONSOLE` picks one outright).
 
 **A memory cap.** The run goes into a systemd scope with `MemoryMax` a few
-GB under the machine's RAM. A run that leaks is then ended by the kernel
-instead of freezing the desktop. `VICTORY_MEM_CAP_GB=0` turns it off.
+GB under the machine's RAM (6 GB under it above 24 GB, 3 GB under it down
+to 13 GB, none below). A run that leaks is then ended by the kernel
+instead of freezing the desktop. `VICTORY_MEM_CAP_GB=0` turns it off; where
+no systemd user session runs, the game is started without the cap.
+
+**Which card.** With an APU's graphics beside a discrete Radeon, the
+launcher sends the game to the discrete card (`MESA_VK_DEVICE_SELECT`,
+unless you set it or `DRI_PRIME` yourself). The script alone leaves the
+choice to Mesa.
 
 **Auto restart.** With `auto_restart = on`, when the runtime ends itself to
 apply restart settings it leaves `restart.request` in its data folder; the
@@ -134,8 +164,26 @@ recommends and a Steam Deck mode.
 ## Unified memory (AMD APUs)
 
 On an APU the card has no memory of its own, so it can read the title's
-memory where it lies instead of working on copies. There are two ways, and
-the script picks the first that is there.
+memory where it lies instead of working on copies. **It is optional.**
+Without it, and on every discrete card, title memory is copied to the
+card, which works on any driver; the script says which way it took:
+
+```
+==> card: amd-integrated; unified memory: copies (AMD APU on the stock Mesa driver (optional and faster: the patched RADV, docs/unified-memory.md))
+==> card: amd-discrete; unified memory: copies (a discrete card has memory of its own; unified memory is for APUs)
+==> card: amd-integrated; unified memory: driver-mapped (AMD APU and the patched RADV is built)
+```
+
+| `unified_memory` | AMD APU | discrete card, other vendors |
+|---|---|---|
+| `auto` (the default) | driver-mapped if the patched RADV is built, else copies | copies |
+| `on` | driver-mapped if the patched RADV is built, else the shim if it is built, else copies | copies (a line says the setting was ignored) |
+| `off` | copies | copies |
+
+What the card is comes from the launcher (`VICTORY_GPU_KIND`), or, when
+the script runs alone, from the kernel: an AMD card whose PCI id is not one
+of the APUs' is a discrete one. A discrete card never takes either way,
+even if the patched driver is installed. There are two ways:
 
 ### With a patched RADV (the faster one)
 
@@ -202,8 +250,24 @@ show what the kernel answers on your machine.
   ([performance.md](performance.md), rank 5). Point `PROTONPATH` at such a
   build if you have one.
 
+## Other Proton builds
+
+`PROTONPATH` picks the Proton: unset, umu-run downloads and uses the newest
+GE-Proton, which is what was tested (GE-Proton11-15, unpatched). A folder
+of your own works the same way, for example a Steam one:
+
+```sh
+PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" tools/linux/play.sh /path/to/your/dump
+```
+
+Valve's builds were not run here. What differs: `FSR4_UPGRADE` is
+GE-Proton's switch, so on Valve's Proton AMD's library offers what the
+card supports by itself (FSR 4 on RDNA 4, FSR 3.1 otherwise), and the
+runtime falls back to FSR 3.1 by itself where FSR 4 is not offered.
+
 ## Not tested
 
 - NVIDIA and Intel cards under Proton.
+- AMD RDNA 2 cards (supported, but none was at hand).
 - Distributions without systemd (the script then runs without the cap).
-- Steam's own Proton builds. GE-Proton is what was used.
+- Steam's own Proton builds (above).

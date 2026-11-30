@@ -43,6 +43,24 @@ pub struct Config {
     pub warmed_translator: Option<u32>,
     /// The build (size and time of victory.exe) the shaders were last warmed for.
     pub warmed_exe: Option<String>,
+    /// Check for a new launcher at start-up (at most once a day); unset is on.
+    pub update_check: Option<bool>,
+    /// `stable` (default) or `beta` (prereleases too).
+    pub update_channel: Option<String>,
+    /// When the last automatic check ran (Unix seconds).
+    pub update_last_check: Option<u64>,
+    /// A release tag the user chose to skip.
+    pub update_skip: Option<String>,
+    /// Set just before an update restarts the launcher: the version it came
+    /// from, so the new one can offer to update the game runtime too.
+    pub updated_from: Option<String>,
+    /// Safety rules turned off by the user (their ids, `safety.rs`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub safety_off: Vec<String>,
+    /// The dump folder the last quick dump check passed for.
+    pub dump_checked: Option<PathBuf>,
+    /// What the last play run came to (crash recovery).
+    pub last_run: Option<crate::recovery::LastRun>,
 }
 
 impl Config {
@@ -255,6 +273,8 @@ mod tests {
             game_dir: Some("g".into()),
             deck_mode: Some(true),
             warmed_translator: Some(7),
+            safety_off: vec!["few-threads".into()],
+            last_run: Some(crate::recovery::judge("", Some(1), 2, false, true)),
             ..Default::default()
         };
         cfg.save(dir.path()).unwrap();

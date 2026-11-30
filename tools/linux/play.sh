@@ -19,7 +19,9 @@
 #
 # Launcher-only variables: VICTORY_GAME, VICTORY_EXE, VICTORY_BUILD_PROFILE
 # (release, release-lto or diag), VICTORY_XMEM=0 (no patched driver),
-# VICTORY_RADV_ICD, VICTORY_CONSOLE, VICTORY_MEM_CAP_GB.
+# VICTORY_RADV_ICD, VICTORY_GPU_KIND (amd-integrated, amd-discrete, other),
+# VICTORY_CONSOLE, VICTORY_MEM_CAP_GB, PROTONPATH (a Proton folder of your
+# own; the newest GE-Proton otherwise).
 #
 # Written from the steps a working setup uses; the script itself has had
 # little testing. Read it before you run it.
@@ -109,6 +111,15 @@ setting() {  # setting <key>: the file's value in lower case; nothing if it has 
     sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^#]*\).*/\1/Ip" "$SETTINGS" | tail -n 1 |
         tr -d '"\r' | sed 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]'
 }
+# A preset (docs/settings.md) covers upscale_mode: a file with a preset and
+# no upscale_mode line of its own (written by hand: the menu and the runtime
+# write every covered line) means the preset's. Only original_x is the
+# Series X path.
+upscale_mode() {
+    local own; own="$(setting upscale_mode)"
+    if [[ -n "$own" ]]; then echo "$own"; return; fi
+    case "$(setting preset)" in original_x) echo quality ;; esac
+}
 setting_on() {  # setting_on <key> <default>: 1 or 0
     case "$(setting "$1")" in on|1|true|yes) echo 1 ;; off|0|false|no) echo 0 ;; *) echo "$2" ;; esac
 }
@@ -160,58 +171,121 @@ default VICTORY_INPLACE_LEAD off
 default VICTORY_BVH_BUILDER 1
 default VICTORY_RT_MISS 1
 
-# Unified memory (AMD APUs), two ways, OFF unless `unified_memory = on` in
-# the settings file (it has run on one machine only; docs/unified-memory.md).
-UNIFIED="$(setting_on unified_memory 0)"
+# The card the game runs on: amd-integrated (an APU's graphics, which shares
+# the processor's memory), amd-discrete or other. The launcher passes what it
+# detected (VICTORY_GPU_KIND); without it, from the kernel: an AMD card whose
+# id is not one of the APUs' is a discrete one, and the game goes to it.
+APU_IDS=" 163f 1435 1586 150e 15bf 15c8 1900 1901 1114 1681 164e 13c0 1506 1636 1638 164c 15e7 15d8 15dd "
+gpu_kind() {
+    local kind=other dev id
+    for dev in /sys/class/drm/card[0-9]*/device; do
+        [[ -r "$dev/vendor" && -r "$dev/device" ]] || continue
+        [[ "$(<"$dev/vendor")" == 0x1002 ]] || continue
+        id="$(<"$dev/device")"; id="${id#0x}"
+        if [[ "$APU_IDS" == *" $id "* ]]; then
+            [[ "$kind" == other ]] && kind=amd-integrated
+        else
+            kind=amd-discrete
+        fi
+    done
+    echo "$kind"
+}
+GPU_KIND="${VICTORY_GPU_KIND:-$(gpu_kind)}"
+
+# Unified memory: for AMD APUs only, and only where what it needs is built.
+# Everywhere else (a discrete card, another vendor's, an APU on the stock
+# driver) title memory is copied to the card, which works on every driver.
+# The settings file's `unified_memory` (docs/unified-memory.md):
+#   auto (the default)  the driver-mapped way if the patched RADV is built
+#   on                  that, else the shim's way if the shim is built
+#   off                 copies
+# A discrete card never takes either way, whatever the file or a variable
+# says (VICTORY_UNIFIED_FORCE=1 is for experiments).
+case "$(setting unified_memory)" in
+    on|1|2|true|yes) UM_SET=on ;;
+    off|0|false|no) UM_SET=off ;;
+    *) UM_SET=auto ;;
+esac
 #
 # 1. Driver-mapped (docs/unified-memory.md): title memory lives in the card
 #    driver's own pages. Needs the patched RADV that
 #    tools/linux/build-radv-unified.sh builds; used by itself when that build
 #    is where the script puts it. 39.5/39.0 against 44.3/43.1 ms a frame for
 #    the shim path at the test scene (-4.5 ms). VICTORY_XMEM=0 keeps it off;
-#    VICTORY_RADV_ICD names a build somewhere else.
-XMEM_ICD="${VICTORY_RADV_ICD:-$SHARE/radv-unified/share/vulkan/icd.d/radeon_icd.x86_64.json}"
-XMEM="${VICTORY_XMEM:-1}"
-# Not with VICTORY_UMA at 1 or more, nor with VICTORY_PORT_CONSTANTS=1: under
-# the patched driver those views of title memory are read-only mirrors, and
-# a shader's write there loses the device.
-if [[ "$XMEM" != 0 && -f "$XMEM_ICD" ]] &&
-   [[ "${VICTORY_UMA:-}" =~ ^[1-9] || "${VICTORY_PORT_CONSTANTS:-0}" == 1 ]]; then
-    echo "!! driver-mapped unified memory left off: VICTORY_UMA=${VICTORY_UMA:-} / VICTORY_PORT_CONSTANTS=${VICTORY_PORT_CONSTANTS:-} would make its views read-only" >&2
-    XMEM=0
-fi
-if [[ "$XMEM" != 0 && "$UNIFIED" == 1 && -f "$XMEM_ICD" && -z "${VK_DRIVER_FILES:-}" ]]; then
-    XMEM=1
-    # Exported outright, not as defaults: a defaulted VICTORY_UMA is decided
-    # again by the runtime from the settings file (unified_memory = on means
-    # the shim path), which without the shim loaded leaves every page copied.
-    export VK_DRIVER_FILES="$XMEM_ICD"
-    export VICTORY_UNIFIED=1
-    export VICTORY_UMA=0
-    # Windows outside buffers in the card's own memory pool (on an APU the same RAM,
-    # but that budget is mostly empty while the shared one fills up).
-    default VICTORY_WINDOWS_BAR_MB 6144
-else
-    XMEM=0
-fi
+#    VICTORY_RADV_ICD names a build somewhere else. The runtime checks the
+#    driver when it starts and copies as before if it does not pass.
 # 2. The page pool read in place through the shim of tools/uma-shim, built as
-#    libvictory_uma_shim.so into $SHARE (docs/linux-proton.md). Used when the
-#    patched driver is not.
-# Without either (or on a discrete card) the pages are copied, which works everywhere.
+#    libvictory_uma_shim.so into $SHARE (docs/linux-proton.md).
+XMEM_ICD="${VICTORY_RADV_ICD:-$SHARE/radv-unified/share/vulkan/icd.d/radeon_icd.x86_64.json}"
 UMA_SHIM="$SHARE/libvictory_uma_shim.so"
-if [[ "$XMEM" == 1 ]]; then
-    :
-elif [[ "$UNIFIED" == 1 && -f "$UMA_SHIM" ]]; then
-    default VICTORY_UMA 2
-    if [[ "$VICTORY_UMA" != 0 ]]; then
-        default VICTORY_LATE_WAIT 3
-        default VICTORY_CARD_BUFFERS 1
-        default VICTORY_WINDOWS_BAR_MB 6144
-        export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$UMA_SHIM"
+UM_WAY=copies
+if [[ "$GPU_KIND" != amd-integrated && "${VICTORY_UNIFIED_FORCE:-0}" != 1 ]]; then
+    # (what the card is goes first: there no setting could turn it on)
+    if [[ "$GPU_KIND" == amd-discrete ]]; then
+        UM_WHY="a discrete card has memory of its own; unified memory is for APUs"
+    else
+        UM_WHY="not an AMD APU"
     fi
+elif [[ "$UM_SET" == off ]]; then
+    UM_WHY="unified_memory = off"
+elif [[ "${VICTORY_XMEM:-1}" != 0 && -f "$XMEM_ICD" && -z "${VK_DRIVER_FILES:-}" ]] &&
+     [[ "${VICTORY_UMA:-}" =~ ^[1-9] || "${VICTORY_PORT_CONSTANTS:-0}" == 1 ]]; then
+    # Not with VICTORY_UMA at 1 or more, nor with VICTORY_PORT_CONSTANTS=1:
+    # under the patched driver those views of title memory are read-only
+    # mirrors, and a shader's write there loses the device.
+    UM_WHY="the patched RADV is built, but VICTORY_UMA=${VICTORY_UMA:-} / VICTORY_PORT_CONSTANTS=${VICTORY_PORT_CONSTANTS:-} would make its views read-only"
+    [[ "$UM_SET" == on && -f "$UMA_SHIM" ]] && UM_WAY=shim
+elif [[ "${VICTORY_XMEM:-1}" != 0 && -f "$XMEM_ICD" && -z "${VK_DRIVER_FILES:-}" ]]; then
+    UM_WAY=driver-mapped
+    UM_WHY="AMD APU and the patched RADV is built"
+elif [[ "$UM_SET" == on && -f "$UMA_SHIM" ]]; then
+    UM_WAY=shim
+    UM_WHY="AMD APU, unified_memory = on and the uma shim is built"
+elif [[ "$UM_SET" == on ]]; then
+    UM_WHY="unified_memory = on, but neither the patched RADV nor the uma shim is built (docs/unified-memory.md)"
 else
-    default VICTORY_UMA 0
+    UM_WHY="AMD APU on the stock Mesa driver (optional and faster: the patched RADV, docs/unified-memory.md)"
 fi
+case "$UM_WAY" in
+    driver-mapped)
+        # Exported outright, not as defaults: a defaulted VICTORY_UMA is decided
+        # again by the runtime from the settings file (unified_memory = on means
+        # the shim path), which without the shim loaded leaves every page copied.
+        export VK_DRIVER_FILES="$XMEM_ICD"
+        export VICTORY_UNIFIED=1
+        export VICTORY_UMA=0
+        # Windows outside buffers in the card's own memory pool (on an APU the same RAM,
+        # but that budget is mostly empty while the shared one fills up).
+        default VICTORY_WINDOWS_BAR_MB 6144
+        ;;
+    shim)
+        default VICTORY_UMA 2
+        if [[ "$VICTORY_UMA" != 0 ]]; then
+            default VICTORY_LATE_WAIT 3
+            default VICTORY_CARD_BUFFERS 1
+            default VICTORY_WINDOWS_BAR_MB 6144
+            export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$UMA_SHIM"
+        fi
+        ;;
+    *)
+        # Copies. Both unified-memory switches are held off outright where the
+        # file's line or a variable could still turn one on without what it
+        # needs (the runtime would then skip card copies it has to make): on
+        # anything but an APU, and for `on` with nothing built. With `auto`
+        # on an APU the runtime's own check gives off.
+        if [[ "$GPU_KIND" != amd-integrated && "${VICTORY_UNIFIED_FORCE:-0}" != 1 ]] ||
+           [[ "$UM_SET" != auto ]]; then
+            if [[ "${VICTORY_UMA:-0}" =~ ^[1-9] || "${VICTORY_UNIFIED:-0}" == 1 ]]; then
+                echo "!! VICTORY_UMA / VICTORY_UNIFIED ignored: $UM_WHY" >&2
+            fi
+            export VICTORY_UMA=0
+            export VICTORY_UNIFIED=0
+        else
+            default VICTORY_UMA 0
+        fi
+        ;;
+esac
+echo "==> card: $GPU_KIND; unified memory: $UM_WAY ($UM_WHY)"
 
 # Intros skipped (-skipToIIS) and the first screen's A pressed by the runtime,
 # unless VICTORY_SKIP_INTRO=0 or the file says skip_intro = off.
@@ -227,7 +301,7 @@ else default VICTORY_AUTO_ENGAGE "$ENGAGE"; fi
 
 # The console the title is told it runs on (docs/settings.md, upscale_mode):
 # performance is a Series S (tested), quality a Series X. VICTORY_CONSOLE picks one outright.
-case "${VICTORY_CONSOLE:-}:${VICTORY_UPSCALE_MODE:-$(setting upscale_mode)}" in
+case "${VICTORY_CONSOLE:-}:${VICTORY_UPSCALE_MODE:-$(upscale_mode)}" in
     series-x:*|:quality) CONSOLE=series-x; default VICTORY_UPSCALE_MODE quality ;;
     *) CONSOLE=series-s; default VICTORY_UPSCALE_MODE performance ;;
 esac
@@ -241,27 +315,36 @@ export VICTORY_SETTINGS_DEFAULTED="$DEFAULTED"
 
 # cmd.exe of the prefix starts the runtime (see the end). On the first run
 # the prefix does not exist yet.
-CMD="$(find "$WINEPREFIX" -path '*system32/cmd.exe' 2>/dev/null | head -n 1 || true)"
+CMD="$(find "$WINEPREFIX/" -path '*system32/cmd.exe' 2>/dev/null | head -n 1 || true)"
 if [[ -z "$CMD" ]]; then
     echo "==> making the Wine prefix (first run)"
     umu-run wineboot -u > "$SHARE/logs/proton.log" 2>&1 || true
-    CMD="$(find "$WINEPREFIX" -path '*system32/cmd.exe' 2>/dev/null | head -n 1 || true)"
+    CMD="$(find "$WINEPREFIX/" -path '*system32/cmd.exe' 2>/dev/null | head -n 1 || true)"
     [[ -n "$CMD" ]] || { echo "No cmd.exe in the prefix; see $SHARE/logs/proton.log" >&2; exit 1; }
 fi
 
 # The runtime compiles its own helper shaders with d3dcompiler_47. Wine's
 # built-in one cannot; the Windows 10 one can. Put your copies in
 # $SHARE/redist (d3dcompiler_47.x64.dll, and .x86.dll if you have it).
+# Copied whenever the prefix's file is not the same (not "when ours is
+# newer": in a new prefix Wine's own file is the newer one, and with the
+# override below the runtime then loads nothing and ends at once).
 SYS="$WINEPREFIX/pfx/drive_c/windows"
+[[ -d "$SYS/system32" ]] || SYS="$WINEPREFIX/drive_c/windows"
+put_dll() {  # put_dll <ours> <the prefix's>
+    cmp -s "$1" "$2" || cp -f "$1" "$2"
+}
 if [[ -d "$SYS/system32" && -f "$SHARE/redist/d3dcompiler_47.x64.dll" ]]; then
-    cp -u "$SHARE/redist/d3dcompiler_47.x64.dll" "$SYS/system32/d3dcompiler_47.dll"
+    put_dll "$SHARE/redist/d3dcompiler_47.x64.dll" "$SYS/system32/d3dcompiler_47.dll"
     if [[ -f "$SHARE/redist/d3dcompiler_47.x86.dll" && -d "$SYS/syswow64" ]]; then
-        cp -u "$SHARE/redist/d3dcompiler_47.x86.dll" "$SYS/syswow64/d3dcompiler_47.dll"
+        put_dll "$SHARE/redist/d3dcompiler_47.x86.dll" "$SYS/syswow64/d3dcompiler_47.dll"
     fi
-elif [[ ! -f "$SHARE/redist/d3dcompiler_47.x64.dll" ]]; then
-    echo "!! no $SHARE/redist/d3dcompiler_47.x64.dll: helper shaders may fail to compile" >&2
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3dcompiler_47=n"
+else
+    # Without it Wine's own is used: the game starts, but the helper shaders
+    # do not compile and indirect draws are dropped (much of the world missing).
+    echo "!! no $SHARE/redist/d3dcompiler_47.x64.dll (from Windows 10 or 11, System32): helper shaders will not compile and much of the world will be missing (docs/linux-proton.md)" >&2
 fi
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3dcompiler_47=n"
 
 if [[ "$WARM" == 1 ]]; then
     ARGS="shaders $(to_win "$GAME/shaders.rpf")"
@@ -274,7 +357,9 @@ fi
 # A memory cap, so that a runaway run is ended instead of freezing the desktop.
 # On unified memory the card's memory counts too. VICTORY_MEM_CAP_GB=0: no cap.
 TOTAL_GB="$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)"
-CAP_GB="${VICTORY_MEM_CAP_GB:-$((TOTAL_GB > 12 ? TOTAL_GB - 6 : TOTAL_GB))}"
+# (6 GB left to the desktop on a big machine, 3 on a 16 GB one, where the
+# game needs most of what there is.)
+CAP_GB="${VICTORY_MEM_CAP_GB:-$((TOTAL_GB > 24 ? TOTAL_GB - 6 : (TOTAL_GB > 12 ? TOTAL_GB - 3 : 0)))}"
 # The runtime's log goes to a file through cmd.exe's redirection: Proton's
 # own output would bury it otherwise. No path here may hold a space.
 RUN=(umu-run "$CMD" /c "$(to_win "$EXE") $ARGS > $(to_win "$OUT") 2>&1")
@@ -284,10 +369,17 @@ RUN=(umu-run "$CMD" /c "$(to_win "$EXE") $ARGS > $(to_win "$OUT") 2>&1")
 RESTART_MARK="$SHARE/data/restart.request"
 rm -f "$RESTART_MARK"
 RESTARTS=(); RUN_NO=0
+# (The memory cap only where a user scope can be made at all: not every
+# system runs a systemd user session.)
+SCOPED=0
+if [[ "$CAP_GB" != 0 ]] && command -v systemd-run >/dev/null &&
+   systemd-run --user --scope --quiet true 2>/dev/null; then
+    SCOPED=1
+fi
 while :; do
     RUN_NO=$((RUN_NO + 1))
     echo "==> running (log: $OUT)"
-    if [[ "$CAP_GB" != 0 ]] && command -v systemd-run >/dev/null; then
+    if [[ "$SCOPED" == 1 ]]; then
         SCOPE="victory-$$-$RUN_NO"
         trap 'systemctl --user stop "$SCOPE.scope" 2>/dev/null || true' EXIT INT TERM HUP
         systemd-run --user --scope --unit="$SCOPE" --quiet -p MemoryMax="${CAP_GB}G" -- \

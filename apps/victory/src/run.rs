@@ -184,13 +184,34 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        use victory_loader::resolution::FfxPath;
         let series_x_upscaler = victory_loader::resolution::asked_series_x_upscaler();
+        let series_s_render_scale = victory_loader::resolution::asked_series_s_render_scale();
         let series_x = matches!(console, Console::SeriesX);
         if series_x_upscaler && !series_x {
             println!("resolution: series_x_upscaler left out: a Series S takes the FidelityFX path by itself");
         }
+        if series_s_render_scale && series_x {
+            println!("resolution: VICTORY_SERIESS_RENDER_SCALE left out: on a Series X the render scale applies as it is");
+        }
+        // A Series S's FidelityFX path follows the render scale only when
+        // asked (VICTORY_SERIESS_RENDER_SCALE): by itself it is 2/3.
+        let ffx = match (series_x, series_x_upscaler, series_s_render_scale) {
+            (true, true, _) => FfxPath::SeriesX,
+            (false, _, true) => FfxPath::SeriesS,
+            _ => FfxPath::Untouched,
+        };
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size, series_x_upscaler && series_x) };
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, ffx) };
+    }
+    // The title's Series S path, place by place (VICTORY_SERIESS_<NAME>=x;
+    // each off without it): the Series X branch where a quality setting is
+    // overridden. Never its memory budgets and pools.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::seriess::apply_asked(image.base(), size, matches!(console, Console::SeriesS)) };
     }
     // The title's own frame rate follows the `fps_limit` setting
     // (VICTORY_FPS_LIMIT; `title` leaves it at its 30): its frame time,
@@ -236,6 +257,8 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    // A crash inside the host driver names the pipeline it was making.
+    victory_loader::describe_threads_with(victory_hle::thread_doing);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]

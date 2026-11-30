@@ -3,7 +3,9 @@
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a Rust Direct3D 12
 runtime that runs the Xbox Series build of GTA VI on a PC from files you
 supply. This fork's focus is **AMD graphics on Linux under Proton**
-(vkd3d-proton and Mesa RADV). It also builds and runs on Windows.
+(vkd3d-proton and Mesa RADV): from v4.0 any AMD card of RDNA 2 or newer,
+APU or discrete, with the distribution's own Mesa and a stock GE-Proton.
+It also builds and runs on Windows.
 
 **This repository contains no game files, code or assets.** You need your
 own dump of your own copy of the game. The project is not affiliated with or
@@ -11,21 +13,126 @@ endorsed by the game's developer or publisher, nor by upstream VIctory.
 
 ## Status
 
-Developed and measured on one machine: an AMD APU with unified memory, under
-Linux with a recent GE-Proton. The Series S profile at 1080p output is what
-is tested.
+Developed on one machine, an AMD APU (Strix Halo, RDNA 3.5) under Linux,
+and from v4.0 also run on two discrete Radeons (an RX 7900 XTX, RDNA 3,
+with a Ryzen 7 7800X3D; an AI PRO R9700, RDNA 4, with a Ryzen 7 9800X3D)
+on a stock Linux Mint with a stock Mesa and GE-Proton. The
+Series S profile at 1080p output is what is tested. Rendered frames (what
+frame generation multiplies), five minutes and more at one fixed scene (a
+waterfront in the city at night, a still camera), v4.0:
+
+| Machine | Driver and Proton | A frame |
+|---|---|---|
+| APU, the development setup | patched RADV (driver-mapped unified memory), GE-Proton with a wineserver patch | 41 ms (24 frames a second) settled, 42.8 ms median over the hold; with 4x frame generation 85 to 100 frames shown a second |
+| The same APU, as a public user gets it | the system's Mesa 26.3, stock GE-Proton11-15, `unified_memory = auto` (falls back to copies) | 51 ms settled, 52.7 ms median (19 frames a second); 60.7 ms before the copies' gather |
+| Discrete Radeon RX 7900 XTX (RDNA 3, with a Ryzen 7 7800X3D) | Mesa 26.2.3, stock GE-Proton11-15; title memory copied; FSR 3.1 | 50 to 51 ms settled, 54.4 ms median (18 frames a second) over 7 minutes; the card 65 % busy |
+| Discrete Radeon AI PRO R9700 (with a Ryzen 7 9800X3D) | Mesa 26.2.3, stock GE-Proton11-15, a new prefix; title memory copied | 49.4 ms median (20 frames a second) on the build before the copies' gather; 41 to 42 ms with it, measured with the development launcher (the release build itself was not run there again) |
 
 | | |
 |---|---|
-| The fixed test scene (city, night sky on), v2.0 | about 34 ms a frame (29 frames a second) rendered, without frame generation, with driver-mapped unified memory |
-| The same scene, v1.0 | about 43 ms a frame (23 frames a second) |
-| With 2x frame generation | not measured again for v2.0 (v1.0 showed about 36 frames a second from 20 to 22 rendered in a heavier scene); pacing still jitters ([known issues](#known-issues)) |
+| AMD RDNA 2 cards (RX 6000, Steam Deck) | supported (the same driver paths), but none was run |
+| AMD before RDNA 2 (RX 5000 and older) | not supported: no mesh shaders. The launcher says so |
+| With 2x frame generation | works on both machines; pacing still jitters when the rendered rate swings. 3x and 4x are new in v4.0 |
 | Windows | builds and runs; less tested than Linux |
-| Other cards (NVIDIA, Intel, discrete AMD) | not tested by this fork |
+| NVIDIA, Intel | not tested by this fork |
 
 It is playable in the sense of "you can walk and drive around", not smooth.
 Expect hitches while the world streams in, a long first start while shaders
 and pipelines are made, and bugs.
+
+## What is new in v4.0
+
+**Any AMD card of RDNA 2 or newer on any mainstream Linux**: no patched
+driver, no patched Proton, APUs and discrete cards alike. Run on two
+machines (the table above); everything else in this section is checked by
+the launcher's rules and their tests, not on hardware.
+
+- **Unified memory only where it works.** It is for AMD APUs with the
+  patched RADV built, and `unified_memory = auto` (the default) takes it
+  there by itself. An APU on a stock driver falls back to copying title
+  memory; a discrete card never takes it, whatever the setting or a
+  variable says. The launch script's first line and the launcher's Detected
+  list say which way was taken and why
+  ([docs/linux-proton.md](docs/linux-proton.md#unified-memory-amd-apus)).
+- **The launcher says what is supported** before it starts anything: the
+  card's generation (from its id or name), the Vulkan driver and its
+  version, and whether the driver has mesh shaders. A card from before
+  RDNA 2 (RX 5000, RX 500, Vega), or a Mesa too old for mesh shaders, is
+  called not supported in plain words instead of showing an empty world
+  ([docs/launcher.md](docs/launcher.md#what-is-supported)); the runtime's
+  log says the same.
+- **Defaults for discrete cards**: unified memory off, the game sent to the
+  discrete card when an APU's graphics sit beside it, FSR 4 on RDNA 4 and
+  3.5 and FSR 3.1 on older cards, 1080p rendered, and an expected frame
+  time from the one discrete card measured, so frame generation is only
+  recommended where the rendered rate carries it.
+- **Minimum versions** written down: Mesa 23.0 (RDNA 2), 23.1 (RDNA 3),
+  25.0 (RDNA 4); tested on 26.2 and 26.3
+  ([docs/linux-proton.md](docs/linux-proton.md#supported-cards-and-drivers)).
+- **"Game files damaged or incomplete"**: a read of a game file that fails
+  or does not decode is said in the log and in red on the screen, instead
+  of a crash somewhere unrelated a moment later.
+- **Frame generation 3x and 4x**: AMD's frame generation makes the middle
+  frame; frames of ours along the title's motion vectors make the others,
+  each picture used only where it shows the pixel's own thing (so no second
+  figure beside the player when the camera turns). 1x is gone (it made
+  nothing).
+- **Discrete cards about 13 % faster** (`VICTORY_CARD_GATHER`, on by
+  itself wherever title memory is copied): what shaders wrote comes down
+  with the submission that wrote it instead of in a fetch of its own that
+  was waited for. Radeon AI PRO R9700: 48 → 41 to 42 ms a frame; an APU
+  without unified memory: 55 → 48 ms
+  ([docs/discrete-copies.md](docs/discrete-copies.md)).
+- **Loading is quicker**: the frame pacer no longer holds loading screens
+  (start to the world 40.4 → 35.5 s on the test machine).
+- **More presets and game settings.** `original_s` and `original_x` (the
+  game's own settings on its Series S and Series X paths), `max_perf` and
+  `max_fps` below `ultra_perf`.
+  99 more of the game's own settings in the menu ("Game settings
+  (advanced)"), and switches for single places where the game lowers
+  quality because it is told it is a Series S
+  ([docs/settings.md](docs/settings.md#presets)). On a machine bound by
+  its processor (the ones tested) presets mostly change the look, not the
+  frame time: 36 to 38 ms under every preset here.
+- **2x frame generation paced evenly** by the same clock as 3x and 4x
+  (spread between shown frames 0.9 ms against 2 to 4 ms).
+- **The launcher looks after weak machines**: rules for little memory and
+  small cards, a hard minimum it asks about before starting, a
+  Safe mode offered after a crash, and a check of your dump against what
+  it noted of it at the first good run, on your computer only
+  ([docs/launcher.md](docs/launcher.md)).
+- **Faces fixed**: characters' faces and arms no longer come out as a pale
+  mask or blocks of colour, and they keep their tattoos and make-up
+  ([docs/visual-fixes.md](docs/visual-fixes.md)).
+- **Presets take effect again**: the level of detail the presets set was
+  not reaching the game on this dump; and the menu now asks to restart when
+  a restart-only setting was changed.
+- **The launcher updates itself** from the public releases (About page;
+  SHA-256 verified, the old one kept for rollback; the daily check sends
+  nothing about you and can be turned off). v3.x launchers have no updater:
+  download v4.0's once by hand
+  ([docs/launcher.md](docs/launcher.md#updates)).
+- **A driver fault while a pipeline is made no longer ends the run**
+  (Windows, `VICTORY_DRIVER_GUARD`): the pipeline is refused, its shaders
+  are saved and listed, and later runs skip it until the driver changes.
+  Written for the RX 9070 crash inside AMD's `amdxc64.dll`; not yet
+  confirmed on such a machine.
+
+Known limits of v4.0:
+
+- **On a discrete card, copies are still much of the frame.** With the
+  gather above, about 7 ms of reading back and 10 ms of copying title
+  memory to the card remain in a 41 ms frame on the R9700; the card is
+  busy 70 % of the time. A faster card helps little; the APU with unified
+  memory is as fast as the discrete card for this reason.
+- **The Series X path with 4x frame generation is not recommended**: the
+  pair is under investigation after a test machine went offline with it.
+  The Series S path (`upscale_mode = performance`, the default) is what is
+  tested.
+- RDNA 2 cards and Valve's own Proton builds were not run.
+- 3x and 4x frame generation are new: looked at walking and in camera
+  turns on one machine; a thin ragged fringe can show on the leading edge
+  of a moving figure. Not looked at: vsync, HDR.
 
 ## What is new in v3.0
 
@@ -59,11 +166,10 @@ Also new:
 - Every number here was taken with `VICTORY_BENCH_STILL=1`, which keeps
   the game's idle camera from starting.
 
-Known issue: on **Windows with an RX 9070** (native Direct3D 12), v2.0
-reportedly faults on the first gameplay frame. It is undiagnosed; a DRED
-log would help (the diagnostics build with `VICTORY_D3D12_DRED=light`, or
-the launcher's Crash report run). The full list is in
-[CHANGELOG.md](CHANGELOG.md).
+Known issue: on **Windows with an RX 9070** (native Direct3D 12) the run
+ends 1.6 s after the start, inside AMD's driver (`amdxc64.dll`, its shader
+compiler, while a compute pipeline is made). See v4.0 above. The full list
+is in [CHANGELOG.md](CHANGELOG.md).
 
 ## What is new in v2.0
 
@@ -182,13 +288,25 @@ Our own findings; work ported from other forks is credited in
 
 ## Requirements
 
-- A 64-bit x86 CPU with AVX2.
-- A Direct3D 12 graphics card and driver with shader model 6.6 and mesh
-  shaders. Under Linux that means a current Mesa (RADV) with vkd3d-proton,
-  as shipped in GE-Proton.
-- Plenty of memory: the title and the runtime together use tens of GB (the
-  base fork recommends 64 GB of RAM), and on an APU the card's memory comes
-  out of the same RAM.
+- A 64-bit x86 CPU with AVX2. Frames are bound by the processor: 8 fast
+  cores or more are what the numbers above come from.
+- **An AMD card of RDNA 2 or newer** (Radeon RX 6000, 7000, 9000; Steam
+  Deck; Ryzen 6000 and newer graphics), APU or discrete: the game's
+  geometry needs mesh shaders at shader model 6.6. RX 5000 and older are
+  not supported. NVIDIA and Intel cards with those features may run but
+  are not tested by this fork.
+- **Linux**: Mesa (RADV) **26.1 or newer recommended** (26.2 and 26.3 are
+  tested); the minimum for mesh shaders is 23.0 on RDNA 2, 23.1 on RDNA 3
+  and 25.0 on RDNA 4. Proton through
+  [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher):
+  **GE-Proton** (11-15 tested, unpatched). No patched driver or Proton is
+  needed ([docs/linux-proton.md](docs/linux-proton.md)).
+- **Memory**: 16 GB at least, 32 GB on an APU (its card shares the RAM).
+  The process peaked near 9 GB in a 12 GB test; the base fork recommends
+  more, and streaming is smoother with it. A discrete card with **8 GB or
+  more** is what to expect to need: the 32 GB card tested had 3 to 10.6 GB
+  in use at 1080p (the runtime keeps to the budget the driver gives it, but
+  no smaller card was run).
 - Your own complete dump of the game (the folder with
   `game_scarlett_master.exe`), outside this repository.
 - To build: Rust (the toolchain is pinned in `rust-toolchain.toml`) and
@@ -216,22 +334,24 @@ the translated shaders are not found.
 # build inside a container with cargo-xwin (docs/building.md)
 XWIN_ACCEPT_LICENSE=1 cargo xwin build --release -p victory --target x86_64-pc-windows-msvc
 
-tools/linux/build-radv-unified.sh                # optional, AMD APUs: the patched RADV, once,
-                                                 # then unified_memory = on in settings.cfg
+tools/linux/build-radv-unified.sh                # optional, AMD APUs only: the patched RADV, once;
+                                                 # unified memory is then taken by itself
 
 tools/linux/play.sh --warm /path/to/your/dump    # once per build, minutes
 tools/linux/play.sh /path/to/your/dump
 ```
 
 Read [docs/linux-proton.md](docs/linux-proton.md) first: the script needs
-`umu-run` and a Windows copy of `d3dcompiler_47.dll`, and unified memory
-needs the patched driver or the shim built. Coming from v1.0, warm the
-shaders again: v2.0 translates them differently.
+`umu-run` and a Windows copy of `d3dcompiler_47.dll`. Nothing else is
+needed on any supported card; on an APU the patched driver is an optional
+speed-up. Coming from v1.0, warm the shaders again: v2.0 translates them
+differently.
 
 ### VIctory Launcher
 
 The **VIctory Launcher** (`apps/launcher`, new in v3.0) does the above for
-you on Windows and Linux: it detects the machine, recommends settings (each
+you on Windows and Linux: it detects the machine, says whether its card and
+driver are supported (v4.0), recommends settings (each
 with its reason, all changeable), writes `settings.cfg`, builds and warms
 `victory.exe` on request, and starts the game (natively on Windows, through
 Proton with `tools/linux/play.sh` on Linux), restarting it when asked. It has
@@ -251,7 +371,7 @@ See [docs/launcher.md](docs/launcher.md), including how to add it to Steam.
 | | |
 |---|---|
 | [docs/building.md](docs/building.md) | building on Windows and cross-building on Linux; warming shaders |
-| [docs/linux-proton.md](docs/linux-proton.md) | running under Proton; the launcher script; unified memory |
+| [docs/linux-proton.md](docs/linux-proton.md) | running under Proton; supported cards, Mesa and Proton versions; the launch script; unified memory |
 | [docs/unified-memory.md](docs/unified-memory.md) | driver-mapped unified memory: building the patched RADV, checking it, risks |
 | [docs/visual-fixes.md](docs/visual-fixes.md) | the picture fixes of v1 and v2 and how to turn each off |
 | [docs/settings.md](docs/settings.md) | the settings file and the in-game menu |

@@ -152,7 +152,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let files = Files::new(file, Io::chosen());
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
-        File { files, id: NEXT_FILE.fetch_add(1, Ordering::Relaxed) },
+        File { files, name: kept.clone(), id: NEXT_FILE.fetch_add(1, Ordering::Relaxed) },
     );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -305,6 +305,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// The path the title opened it by.
+    name: String,
     /// Never given to another file object ([`decoded`]'s keys).
     id: u64,
 }
@@ -1639,6 +1641,39 @@ mod decoded {
     }
 }
 
+/// A request's bytes from a game file could not be read or did not decode:
+/// the file is damaged or incomplete (a dump cut short, a bad copy, a disk
+/// error). The title has no answer to that but to crash a moment later at
+/// some unrelated place, so say it plainly: an error line for the first
+/// requests, and once on the screen (`victory_settings::graph::notice`).
+fn tell_damaged(request: &Request, why: &str) {
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return;
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let name = &unsafe { &*request.source.cast::<Instance<File>>() }.state.name;
+    let told = TOLD.fetch_add(1, Ordering::Relaxed);
+    if told < 8 {
+        tracing::error!(
+            file = name,
+            offset = request.offset,
+            size = request.source_size,
+            failed = why,
+            "game files damaged or incomplete: a read of this file did not give the data the game stored there. \
+             The game will likely crash. Verify your dump: copy the game files again and compare sizes and checksums"
+        );
+    }
+    if told == 0 {
+        let short = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        victory_settings::graph::notice(&[
+            "GAME FILES DAMAGED OR INCOMPLETE",
+            &format!("{short}: READ FAILED AT {}", request.offset),
+            "VERIFY YOUR GAME DUMP. THE GAME MAY CRASH",
+        ]);
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1654,6 +1689,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             hr = format_args!("{:#010x}", hr as u32),
             "dstorage: request failed: {why}"
         );
+        if hr == INVALID_DATA || why == "reading the source" {
+            tell_damaged(request, why);
+        }
         hr
     };
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {

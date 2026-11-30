@@ -2869,6 +2869,13 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// Whether `this` is a texture made for a view the title placed in memory
+/// ([`texture_at`]), not a resource object of the title's own.
+#[cfg(windows)]
+pub(crate) fn made_for_a_view(this: This) -> bool {
+    !this.is_null() && resource(this).host.placed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether resource `this` lies in memory the title mapped itself (made at
 /// an address): the only resource memory that can be unmapped while the
 /// resource lives. A committed resource's memory and a heap's are ours.

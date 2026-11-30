@@ -334,6 +334,30 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     }
 }
 
+/// Set once a buffer in card memory the CPU maps took more than
+/// [`bar_wait_ms`] to make: none is made after that
+/// (`Host::mapped_card_buffer`).
+static BAR_SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The longest a buffer in card memory the CPU maps may take to make
+/// (creation, the wait until it is mapped, the mapping), in milliseconds,
+/// before no more of them are made in the run (`VICTORY_BAR_WAIT_MS`, 1000;
+/// `0`: no limit, as before). After KLBF Lab's guard (its commit 1dc0908,
+/// for a freeze reported there, #226; 100 ms there): a driver whose window
+/// onto the card's memory is short of room maps such a buffer slowly, each
+/// one, and windows outside buffers are made in bursts while the world
+/// streams. What would have gone there lies in the PC's memory, as with
+/// `VICTORY_WINDOWS_BAR_MB=0`. The one that was slow is still used.
+///
+/// Not 100 ms here: the wait until new memory is mapped is one line for all
+/// memory made (`mapped`), and while the world loads a single wait was up
+/// to 97 ms on the APU and 276 ms on a Radeon AI PRO R9700 in runs with
+/// nothing wrong; at 100 ms those would turn the windows off for the run.
+fn bar_wait_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_BAR_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
+}
+
 /// Whether new memory is made resident, and waited for, before anything can
 /// name it (on by default; `VICTORY_WAIT_RESIDENT=0`: as before). A heap or
 /// resource of the default kind is resident once it is made, but its
@@ -1460,7 +1484,19 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             crate::profile::start();
-            victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // `VICTORY_HOST_WAVE=32`: translate as for a card whose waves are at most 32 lanes
+            // (what NVIDIA's get), on a card that has 64 too: an experiment for a driver
+            // whose compiler does not survive one of the 64-lane programs. The offline
+            // `translate` command read it before; a run did not.
+            let asked = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.trim().parse::<u32>().ok());
+            let lanes = match asked {
+                Some(n @ (32 | 64)) if n >= o1.WaveLaneCountMin && n <= o1.WaveLaneCountMax => {
+                    tracing::info!(lanes = n, "VICTORY_HOST_WAVE: shaders are translated for waves of at most this many lanes");
+                    n
+                }
+                _ => o1.WaveLaneCountMax,
+            };
+            victory_shader::emit::set_host_max_wave(lanes);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
@@ -1500,6 +1536,61 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // Which card, driver and system: what a report of a fault inside
+        // the driver (`pipeline::guard`) is worth nothing without.
+        if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            let name = String::from_utf16_lossy(&desc.Description);
+            let version = adapter
+                .as_ref()
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+                .unwrap_or(0);
+            // The system's own record of its version, mapped into every
+            // process at this address (`KUSER_SHARED_DATA`: build number,
+            // major and minor version).
+            let system = |at: usize| ((0x7ffe_0000 + at) as *const u32).read_volatile();
+            tracing::info!(
+                gpu = name.trim_end_matches('\0'),
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                device = format_args!("{:#06x}", desc.DeviceId),
+                driver = format_args!(
+                    "{}.{}.{}.{}",
+                    version >> 48 & 0xffff,
+                    version >> 32 & 0xffff,
+                    version >> 16 & 0xffff,
+                    version & 0xffff
+                ),
+                memory_mb = desc.DedicatedVideoMemory >> 20,
+                shared_mb = desc.SharedSystemMemory >> 20,
+                windows = format_args!("{}.{}.{}", system(0x26c), system(0x270), system(0x260) & 0xffff),
+                "host GPU"
+            );
+        }
+        // Said at the start, in plain words, where the card cannot run the
+        // title at all: its geometry is mesh shaders at shader model 6.6
+        // (AMD: RDNA 2 or newer; under Proton also a Mesa that has them).
+        // Without them every mesh pipeline is refused one by one further on
+        // and the world stays empty, which a log reader would not connect.
+        {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+            let asked = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options).cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+                    .is_ok();
+            let mesh = asked && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            let sm66 = asked && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            if !(mesh && sm66) {
+                tracing::error!(
+                    mesh_shaders = mesh,
+                    shader_model_6_6 = sm66,
+                    "THIS GRAPHICS CARD OR DRIVER IS NOT SUPPORTED: the game's geometry needs mesh shaders at shader model 6.6 \
+                     (AMD Radeon RX 6000 / RDNA 2 or newer, NVIDIA RTX, Intel Arc; on Linux a current Mesa and Proton). \
+                     The run goes on, but the world will be empty or broken"
+                );
+            }
+        }
         tracing::info!("host D3D12 device ready");
         tracing::info!("allocator: {} (VICTORY_ALLOC=mimalloc|system)", crate::alloc::name());
         Ok(Host {
@@ -3161,6 +3252,13 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+    /// With [`card_gather`]: [`CARD_GATHER`]'s root signature and pipeline.
+    gather: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    /// The buffers flights' flagged pieces come down in that no flight has
+    /// (buffer, mapping), each of `gather::bytes` of [`card_gather`]'s slots.
+    gathers: Vec<(ID3D12Resource, usize)>,
+    /// How many of those were made (`gather::most` at most).
+    gathers_made: u32,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -3259,6 +3357,242 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
         if (compare == 2u) hashes.Store4(piece * 16u, h);
     } else {
         hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+/// Whether the pieces a flight's compare flags come down with the flight
+/// itself (`VICTORY_CARD_GATHER=1`; off by default), and how many of them a
+/// flight has room for (`VICTORY_CARD_GATHER_SLOTS`, 94: 6 MiB of the PC's
+/// memory for each flight in the air that compares, up to
+/// `VICTORY_CARD_GATHER_MB` in all, 192; a flight that finds none left has
+/// its pieces fetched). 0: off.
+///
+/// The slots are for a frame's one flight that flags many pieces: at the
+/// test scene one flight a frame flagged 51 (the others three or four
+/// each), and with 30 slots its other pieces were fetched, one fetch a
+/// frame and 8.5 ms of waiting again.
+///
+/// Without it a landing is two trips to the card: the flight (its compare
+/// last, which writes a dword per piece into memory the CPU maps), then,
+/// once the thread that lands flights has read those dwords, a list of its
+/// own that copies the flagged pieces down, and a wait for it. On the
+/// drawing queue that list runs behind whatever was sent meanwhile. Where
+/// the card does not read title memory in place (a discrete card, or an APU
+/// without unified memory) that second trip was most of the landing: at
+/// the test scene 4.1 to 4.4 fetches a frame of 3.7 to 6.1 MB waited for
+/// 19 ms of a 46 to 48 ms frame (a Radeon AI PRO R9700 and the APU without
+/// unified memory alike), the landings came 9 a frame where 22 were
+/// possible, and the submitting thread stood 7 to 8 ms a frame for "lists
+/// in the air".
+///
+/// With it the compare ([`CARD_GATHER`]) copies each piece it flags into a
+/// slot of a buffer in the PC's memory that the flight has to itself
+/// (`CardPlan::gather`), in the same group that hashed it, and notes which
+/// piece a slot holds. The landing reads the slots where it read the dwords:
+/// no list, no wait. A flight that flags more pieces than it has slots for
+/// has the rest fetched as before.
+///
+/// What differs for the merge: a slot holds the piece as the flight's own
+/// compare saw it, so the bytes the card had received from the title are
+/// those of the sends the flight ran behind (`CardPlan::sent_as`), exactly;
+/// a later flight's writes are not in it and come with that flight's own
+/// landing. Of a piece two flights of one landing flagged, the later
+/// flight's slot is the one merged.
+///
+/// Not with [`relay_copy`] (its fetches are checked for tears against the
+/// hash, another way to the same end), and only for submissions sent ahead
+/// with [`relay`].
+fn card_gather() -> u32 {
+    static SLOTS: OnceLock<u32> = OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        // On by default where title memory is copied (a card of its own, or
+        // unified memory off): 47.9/48.2/47.2 -> 42.0/40.7/41.4 ms on an
+        // R9700. Off by default with unified memory (not measured there).
+        // `=1` on, `=0` off.
+        let asked = std::env::var("VICTORY_CARD_GATHER").ok();
+        let copied = !crate::um::on() && crate::inplace::uma::level() == 0;
+        let on = match asked.as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => copied,
+        };
+        if !on || !relay() || relay_copy() {
+            return 0;
+        }
+        let slots = std::env::var("VICTORY_CARD_GATHER_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(94);
+        let slots = slots.clamp(1, gather::MOST);
+        tracing::info!(
+            slots,
+            "VICTORY_CARD_GATHER: the pieces a flight's compare flags come down with the flight, in {} KiB of the PC's memory each",
+            gather::bytes(slots) >> 10
+        );
+        slots
+    })
+}
+
+/// The layout of a flight's gathered pieces ([`card_gather`]), as
+/// [`CARD_GATHER`] writes it and the landing reads it.
+mod gather {
+    /// The first dword: how many pieces the flight's compares flagged while
+    /// asked to gather (more than the slots there are, if they ran out).
+    /// From byte [`TABLE`] on, a dword per slot: the dword of the compare's
+    /// results that the piece in the slot has. From [`DATA`] on, the slots.
+    pub(super) const TABLE: usize = 64;
+    pub(super) const DATA: usize = 64 << 10;
+    /// A slot: a piece widened to 16 bytes at both ends.
+    pub(super) const SLOT: usize = (64 << 10) + 64;
+    /// The most slots the table has room for.
+    pub(super) const MOST: u32 = ((DATA - TABLE) / 4) as u32;
+
+    /// The buffer for `slots` slots.
+    pub(super) fn bytes(slots: u32) -> u64 {
+        ((DATA + slots as usize * SLOT) as u64).next_multiple_of(64 << 10)
+    }
+
+    /// The most buffers of `slots` slots there may be at once
+    /// (`VICTORY_CARD_GATHER_MB`, 192 MiB of them): they lie in the PC's
+    /// memory shared with the card, which is not paged out.
+    pub(super) fn most(slots: u32) -> u32 {
+        static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let mb = *MB.get_or_init(|| std::env::var("VICTORY_CARD_GATHER_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(192));
+        ((mb << 20) / bytes(slots)).clamp(1, 4096) as u32
+    }
+
+    /// The most pieces one flight's compares flagged while gathering, since
+    /// the last frame-rate line; flights that found no buffer left.
+    pub(super) static MOST_FLAGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub(super) static NO_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Since the last frame-rate line: pieces landed out of slots, their
+    /// bytes, pieces flagged with no slot left (fetched), flights that
+    /// gathered, landings that needed no fetch, landings that fetched.
+    pub(super) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+    /// The frame-rate line's.
+    pub(super) fn log(frames: f64) {
+        let slots = super::card_gather();
+        if slots == 0 {
+            return;
+        }
+        let [pieces, bytes, over, flights, free, fetched] = [0, 1, 2, 3, 4, 5].map(|i| STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+        let most = MOST_FLAGGED.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let none = NO_BUFFER.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+        tracing::info!(
+            "pieces brought down with their flight per frame (VICTORY_CARD_GATHER=1, {slots} slots a flight, at most {} buffers): \
+             {pieces:.0} pieces {:.1} MB out of {flights:.1} flights' slots, {over:.1} flagged with no slot left (fetched; the most \
+             one flight flagged: {most}), {none:.2} flights with no buffer left; landings of flights that compared: {free:.1} without \
+             a fetch, {fetched:.1} with one",
+            super::gather::most(slots),
+            bytes / 1e6
+        );
+    }
+}
+
+/// [`CARD_COMPARE`], and with [`card_gather`] the pieces it flags copied down
+/// in the same group: `compare`'s low byte is that shader's `compare`, the
+/// bits above it the slots `gathered` has (0: none are taken). The group's
+/// first thread takes the slot (the count of pieces flagged, in the first
+/// dword, goes up by one; past the last slot nothing is copied), and the
+/// group's 64 threads copy the piece as they hashed it, each every 64th
+/// 16 bytes.
+pub(crate) const CARD_GATHER: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's dword in `differs`, in bytes
+    uint compare;  // low byte: 0 the hashes are stored; else compared with those stored (2: and then stored); above: slots
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+RWByteAddressBuffer gathered : register(u2);
+groupshared uint4 parts[64];
+groupshared uint slot;
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint at = lo + thread * 16u;
+    [loop]
+    for (; at + 7168u < hi; at += 8192u) {
+        uint4 v0 = now.Load4(at + 0u);
+        uint4 v1 = now.Load4(at + 1024u);
+        uint4 v2 = now.Load4(at + 2048u);
+        uint4 v3 = now.Load4(at + 3072u);
+        uint4 v4 = now.Load4(at + 4096u);
+        uint4 v5 = now.Load4(at + 5120u);
+        uint4 v6 = now.Load4(at + 6144u);
+        uint4 v7 = now.Load4(at + 7168u);
+        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    [loop]
+    for (; at < hi; at += 1024u) {
+        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        uint mode = compare & 255u;
+        uint room = compare >> 8u;
+        uint took = 0xffffffffu;
+        h = parts[0];
+        [loop]
+        for (uint i = 1u; i < 64u; ++i) {
+            h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+        if (mode != 0u) {
+            uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+            bool flag = any(h != hashes.Load4(piece * 16u));
+            differs.Store(out_at + id.x * 4u, (folded << 1u) | (flag ? 1u : 0u));
+            if (mode == 2u) hashes.Store4(piece * 16u, h);
+            if (flag && room != 0u) {
+                uint was;
+                gathered.InterlockedAdd(0u, 1u, was);
+                if (was < room) {
+                    took = was;
+                    gathered.Store(64u + was * 4u, out_at / 4u + id.x);
+                }
+            }
+        } else {
+            hashes.Store4(piece * 16u, h);
+        }
+        slot = took;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint to = slot;
+    if (to == 0xffffffffu) return;
+    // (The slot's first byte is the piece's `lo`.)
+    uint base = 65536u + to * 65600u - lo;
+    [loop]
+    for (uint a = lo + thread * 16u; a < hi; a += 1024u) {
+        gathered.Store4(base + a, now.Load4(a));
     }
 }
 "#;
@@ -3494,6 +3828,32 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// With [`card_gather`]: where the pieces its compare flags come down
+    /// (buffer, mapping; `gather` has the layout), its own until
+    /// `Host::card_done`.
+    gather: Option<(ID3D12Resource, usize)>,
+}
+
+impl CardPlan {
+    /// The pieces the plan's compare brought down itself ([`card_gather`]),
+    /// by their dword in the compare's results: where each one's bytes are
+    /// (its slot). The card has run the plan.
+    fn gathered(&self) -> std::collections::HashMap<u32, usize> {
+        let Some((_, data)) = &self.gather else {
+            return Default::default();
+        };
+        let slots = card_gather();
+        // SAFETY: the mapping, of `gather::bytes(slots)` bytes; the card has
+        // run the flight that wrote it and the buffer is this plan's alone.
+        unsafe {
+            let flagged = (*data as *const u32).read_volatile();
+            gather::STATS[2].fetch_add(u64::from(flagged.saturating_sub(slots)), Ordering::Relaxed);
+            gather::MOST_FLAGGED.fetch_max(u64::from(flagged), Ordering::Relaxed);
+            (0..flagged.min(slots) as usize)
+                .map(|slot| (((*data + gather::TABLE) as *const u32).add(slot).read_volatile(), *data + gather::DATA + slot * gather::SLOT))
+                .collect()
+        }
+    }
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5199,6 +5559,8 @@ fn late_line(frames: f64) {
     }
     submits::log(frames);
     crate::land::log(frames);
+    gather::log(frames);
+    crate::who::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -5977,58 +6339,71 @@ impl Host {
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
-            D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        // A compute shader of ours with its root signature inside: both made.
+        let make = |source: &str| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+            let mut code: Option<ID3DBlob> = None;
+            // SAFETY: the source and names live through the call; the out
+            // pointer is ours. Then the blob's own bytes.
+            unsafe {
+                D3DCompile(
+                    source.as_ptr().cast(),
+                    source.len(),
+                    windows::core::s!("card compare"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )?;
+                let code = code.ok_or_else(windows::core::Error::empty)?;
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                Ok((root, pso))
+            }
+        };
+        let (root, pso) = make(CARD_COMPARE)?;
+        #[cfg(feature = "diagnostics")]
+        name(&pso, || crate::replay::play::COMPARE.into());
+        // ([`card_gather`]: without its shader the pieces are fetched, as before.)
+        let gather = match (card_gather() > 0).then(|| make(CARD_GATHER)) {
+            Some(Ok(made)) => Some(made),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "VICTORY_CARD_GATHER: the compare that brings pieces down could not be made; they are fetched");
+                None
+            }
+            None => None,
+        };
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
-        unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
-            let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                },
-                ..Default::default()
-            })?;
-            #[cfg(feature = "diagnostics")]
-            name(&pso, || crate::replay::play::COMPARE.into());
-            Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
-                fetch: list()?,
-                root,
-                pso,
-                differs: (differs, data as usize, RESULTS),
-                fetched: None,
-                taken: 0,
-                out: 0,
-            })
-        }
+        Ok(CardWork {
+            sync: vec![list()?],
+            check: vec![list()?],
+            fetch: list()?,
+            root,
+            pso,
+            differs: (differs, data as usize, RESULTS),
+            fetched: None,
+            taken: 0,
+            out: 0,
+            gather,
+            gathers: Vec::new(),
+            gathers_made: 0,
+        })
     }
 
     /// Before a submission's lists run, for copies in the card's memory
@@ -6162,6 +6537,8 @@ impl Host {
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        shadow.who(crate::who::UP, bytes);
+                        shadow.who(crate::who::UP_RANGES, ranges.len() as u64);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
@@ -6260,6 +6637,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            gather: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -6315,6 +6693,33 @@ impl Host {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
+            // [`card_gather`]: the pieces flagged come down with the flight,
+            // into a buffer the plan has to itself. Its count starts at 0.
+            let slots = card_gather();
+            if flown && work.gather.is_some() && plan.ranges.iter().any(|r| r.compared && !r.picked) {
+                plan.gather = work.gathers.pop().or_else(|| {
+                    // (No more than `gather::most`: such a flight's pieces
+                    // are fetched.)
+                    if work.gathers_made >= gather::most(slots) {
+                        return None;
+                    }
+                    let (buffer, data) = self.shared_buffer(gather::bytes(slots))?;
+                    name(&buffer, || "card compare: the pieces flagged".into());
+                    work.gathers_made += 1;
+                    Some((buffer, data as usize))
+                });
+                match &plan.gather {
+                    Some((_, data)) => {
+                        // SAFETY: the mapping; no flight has the buffer.
+                        unsafe { (*data as *mut u32).write_volatile(0) };
+                        gather::STATS[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {
+                        gather::NO_BUFFER.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let gathering = plan.gather.as_ref().zip(work.gather.as_ref()).map(|((buffer, _), made)| (buffer.clone(), made.clone()));
             let (allocator, list) = &check;
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
@@ -6333,9 +6738,20 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
+                    match &gathering {
+                        Some((buffer, (root, pso))) => {
+                            list.SetComputeRootSignature(root);
+                            list.SetPipelineState(pso);
+                            list.SetComputeRootUnorderedAccessView(4, buffer.GetGPUVirtualAddress());
+                        }
+                        None => {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                        }
+                    }
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // (With `gathering`: the slots there are, above the mode.)
+                    let room = if gathering.is_some() { slots << 8 } else { 0 };
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
@@ -6344,7 +6760,7 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 | room } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -6387,6 +6803,9 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        if let Some(gather) = plan.gather {
+            work.gathers.push(gather);
+        }
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
@@ -6460,6 +6879,14 @@ impl Host {
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
+        // The number of each of `pieces` in its copy.
+        let mut numbers: Vec<u32> = Vec::new();
+        // [`card_gather`], by copy and piece, for the pieces these plans
+        // flagged: where the last plan that flagged it brought it down, with
+        // the send that plan ran behind; `None` where it has no slot of it
+        // (the piece is fetched, which brings what every plan here wrote).
+        let gathers = card_gather() > 0;
+        let mut slots: std::collections::HashMap<(usize, u32), Option<(usize, u64)>> = Default::default();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
@@ -6487,6 +6914,21 @@ impl Host {
                     })
                     .collect();
                 let fetched = flagged_pieces(&flags);
+                if gathers {
+                    let by_dword = plan.gathered();
+                    let mut here: std::collections::HashMap<(usize, u32), usize> = Default::default();
+                    for r in plan.ranges.iter().filter(|r| !r.picked && r.compared) {
+                        let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                        for p in 0..r.span.pieces {
+                            if let Some(at) = by_dword.get(&(r.at + p)) {
+                                here.insert((copy, r.span.first + p), *at);
+                            }
+                        }
+                    }
+                    for key in &fetched {
+                        slots.insert(*key, here.get(key).map(|at| (*at, plan.sent_as)));
+                    }
+                }
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -6511,10 +6953,12 @@ impl Host {
                             }
                             seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
+                            numbers.push(r.span.first + p);
                             total += (hi - lo) as u64;
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                    r.shadow.who(crate::who::COMPARED, u64::from(r.span.pieces));
                 }
             }
         }
@@ -6523,7 +6967,10 @@ impl Host {
             let keys: Vec<land::Piece> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)).collect();
             total = 0;
-            pieces = land::ordered(&keys)
+            // (What is joined lies in one block of one copy: one piece.)
+            let ordered = land::ordered(&keys);
+            numbers = ordered.iter().map(|o| numbers[o.0]).collect();
+            pieces = ordered
                 .into_iter()
                 .map(|(i, title, len)| {
                     let shadow = &pieces[i].0;
@@ -6533,6 +6980,38 @@ impl Host {
                     (shadow.clone(), lo, lo + len, at)
                 })
                 .collect();
+        }
+        // [`card_gather`]: the pieces that came down with their flight, each
+        // with where its first byte is and the send its bytes ran behind.
+        // The others are fetched, and come down one after the other.
+        let down: Vec<Option<(usize, u64)>> = pieces
+            .iter()
+            .zip(&numbers)
+            .map(|((shadow, lo, _, _), number)| {
+                let (slot, behind) = (*slots.get(&(std::sync::Arc::as_ptr(shadow) as usize, *number))?)?;
+                Some((slot + lo.checked_sub(shadow.card_hashed(*number).0)?, behind))
+            })
+            .collect();
+        if gathers {
+            total = 0;
+            for (piece, _) in pieces.iter_mut().zip(&down).filter(|(_, down)| down.is_none()) {
+                piece.3 = total;
+                total += (piece.2 - piece.1) as u64;
+            }
+            let brought = pieces.iter().zip(&down).filter(|(_, down)| down.is_some());
+            gather::STATS[0].fetch_add(brought.clone().count() as u64, Ordering::Relaxed);
+            gather::STATS[1].fetch_add(brought.map(|(p, _)| (p.2 - p.1) as u64).sum::<u64>(), Ordering::Relaxed);
+            if !pieces.is_empty() {
+                gather::STATS[if down.iter().all(Option::is_some) { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Whether any piece is fetched.
+        let fetching = down.iter().any(Option::is_none);
+        if crate::who::on() {
+            for (shadow, lo, hi, _) in &pieces {
+                shadow.who(crate::who::FLAGGED, 1);
+                shadow.who(crate::who::DOWN, (hi - lo) as u64);
+            }
         }
         land::spent(land::stat::GATHER, gathering);
         if fetch.is_none() {
@@ -6554,8 +7033,10 @@ impl Host {
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
-            // fetch, if that goes to the queue the sends went to.
-            let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
+            // fetch, if that goes to the queue the sends went to. (With
+            // [`card_gather`] the next landing's pieces came down behind the
+            // sends its flights ran behind, which are no older than these.)
+            let after = match gathers || fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
                 true => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
@@ -6565,14 +7046,16 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
+        if fetching && f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
             f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
         }
-        let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+        let (buffer, data) = match f.buffer.clone() {
+            Some((buffer, data, _)) => (Some(buffer), data),
+            None if !fetching => (None, 0),
+            None => fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)")),
         };
-        f.sent += 1;
+        f.sent += u64::from(fetching);
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
@@ -6587,10 +7070,17 @@ impl Host {
         // event are this thread's.
         let ran = unsafe {
             (|| -> windows::core::Result<u64> {
+                // (Every piece came down with its flight: no list, no wait.)
+                let Some(buffer) = buffer.as_ref().filter(|_| fetching) else {
+                    return Ok(behind);
+                };
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                for (i, (shadow, lo, hi, at)) in check.as_ref().map_or(&pieces, |c| &c.copies).iter().enumerate() {
+                    if down.get(i).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    list.CopyBufferRegion(buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -6629,14 +7119,17 @@ impl Host {
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
         let us = waiting.elapsed().as_micros() as u64;
-        RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
-        {
+        if fetching {
             use crate::shadow::CARD_STATS;
-            CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+            RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
+            CARD_STATS[3].fetch_add(down.iter().filter(|d| d.is_none()).count() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
+        // Each piece: where its bytes are, and the send they ran behind.
+        let from: Vec<(usize, u64)> =
+            pieces.iter().zip(&down).map(|((.., at), down)| down.unwrap_or((data + *at as usize, after))).collect();
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
@@ -6654,13 +7147,16 @@ impl Host {
                     }
                 }
                 let mut notes = land::Notes::default();
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                let job: Vec<usize> = jobs[j].clone().collect();
+                // (Pieces of one copy whose bytes ran behind the same send.)
+                for run in job.chunk_by(|&a, &b| std::sync::Arc::ptr_eq(&pieces[a].0, &pieces[b].0) && from[a].1 == from[b].1) {
+                    let addressed: Vec<(usize, usize, usize)> = run.iter().map(|&i| (pieces[i].1, pieces[i].2, from[i].0)).collect();
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
-                    // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    // for this call. Or a slot of a plan being landed, which
+                    // the card wrote before it ended the flight and nothing
+                    // writes until the plan is done with.
+                    put.fetch_add(unsafe { pieces[run[0]].0.land_card(&addressed, from[run[0]].1, &mut notes) }, Ordering::Relaxed);
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -6674,10 +7170,11 @@ impl Host {
                     // SAFETY: as below.
                     unsafe { check.look(i, data) };
                 }
+                let _ = at;
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
-                // the copy into it has run.
-                let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-                let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                // the copy into it has run. Or a slot, as above.
+                let gpu = unsafe { std::slice::from_raw_parts(from[i].0 as *const u8, hi - lo) };
+                let merged = shadow.card_merge_relay(*lo, gpu, from[i].1, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
                 written += merged as u64;
             }
@@ -6690,11 +7187,18 @@ impl Host {
             }
             f.had.fetched(
                 ahead,
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
+                pieces
+                    .iter()
+                    .zip(&down)
+                    .filter(|(_, down)| down.is_none())
+                    .map(|((shadow, lo, hi, _), _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
-        // Sends up to `after` are of no use to any later merge.
-        crate::shadow::relay_fetched(after);
+        // Sends up to `after` are of no use to any later merge. (With
+        // [`card_gather`] a later landing's pieces came down behind the sends
+        // its flights ran behind: no older than these flights', but older
+        // than a fetch sent now.)
+        crate::shadow::relay_fetched(if gathers { behind } else { after });
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -13074,6 +13578,8 @@ impl Host {
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
     /// that offer it); logged once.
     pub(crate) fn mapped_card_memory(&self) -> bool {
+        // (Asked whether the host has it; [`BAR_SLOW`] is asked where a
+        // buffer is made.)
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -13097,9 +13603,10 @@ impl Host {
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
-        if !self.mapped_card_memory() {
+        if !self.mapped_card_memory() || BAR_SLOW.load(Ordering::Relaxed) {
             return None;
         }
+        let making = std::time::Instant::now();
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -13147,6 +13654,18 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        // A driver that takes long to show card memory to the CPU (a bus
+        // window that is small, or full): no more is asked of it for the run.
+        let ms = making.elapsed().as_millis() as u64;
+        let most = bar_wait_ms();
+        if most > 0 && ms > most && !BAR_SLOW.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                ms,
+                size,
+                "a buffer in card memory the CPU maps took more than {most} ms to make (VICTORY_BAR_WAIT_MS; 0: never mind): \
+                 no more are made in this run, what would have gone there lies in the PC's memory"
+            );
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {

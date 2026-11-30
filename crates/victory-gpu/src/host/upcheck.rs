@@ -699,7 +699,12 @@ mod tests {
         assert!(!base.is_null());
         crate::shadow::register(resource, base as u64, len as u64);
         let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
-        assert!(super::super::relay_exact() && super::super::relay_copy(), "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1");
+        // (Or `VICTORY_CARD_GATHER=1` in place of the copy queue: the pieces
+        // come down with their flight, which is in order as well.)
+        assert!(
+            super::super::relay_exact() && (super::super::relay_copy() || super::super::card_gather() > 0),
+            "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 (or VICTORY_CARD_GATHER=1)"
+        );
         // SAFETY: `len` bytes just committed.
         (unsafe { std::slice::from_raw_parts_mut(base, len) }, base as usize, shadow)
     }

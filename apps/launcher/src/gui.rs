@@ -9,7 +9,8 @@ use crate::launch::{self, Diag, Mode};
 use crate::logs::{self, Filter};
 use crate::recommend::{self, Recommendation};
 use crate::theme::{self, ACCENT, ACCENT_HOVER, BAD, BORDER, GOOD, MUTED, PANEL_HI, TEXT, WARN};
-use crate::{Cli, TITLE, gamepad, settings_io};
+use crate::update::{self, Found, Install, Tree};
+use crate::{Cli, TITLE, dumpcheck, gamepad, recovery, safety, settings_io};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,16 @@ struct RunStatus {
     warm_ok: bool,
     mode: Option<Mode>,
     exe: Option<PathBuf>,
+    /// What the run came to (not for warm runs), for launcher.toml.
+    judged: Option<recovery::LastRun>,
+}
+
+/// The dump check, as its thread reports it.
+#[derive(Default)]
+struct DumpStatus {
+    report: Option<dumpcheck::Report>,
+    /// A full check running.
+    progress: Option<Arc<dumpcheck::Progress>>,
 }
 
 #[derive(Default)]
@@ -75,8 +86,40 @@ struct BuildStatus {
     result: Option<(Profile, bool)>,
 }
 
+/// The updater, as its threads report it.
+#[derive(Default)]
+struct UpdateStatus {
+    checking: bool,
+    /// The last check was the button's (so "up to date" is said).
+    manual: bool,
+    /// A newer release, until it is installed, put off or skipped.
+    found: Option<update::Release>,
+    /// Later: hidden until the next start.
+    later: bool,
+    /// The last check's result in words, and when (Unix seconds).
+    result: Option<(String, Color32)>,
+    /// A check reached GitHub (so the daily timer restarts).
+    reached: Option<u64>,
+    installing: bool,
+    progress: Option<(u64, Option<u64>)>,
+    /// Installed: restart into it.
+    installed: Option<String>,
+    error: Option<String>,
+    /// The source tree's state, for the offer after an update.
+    tree: Option<Tree>,
+    /// git pull finished (true: build next).
+    pulled: Option<bool>,
+}
+
 pub struct App {
     ctx: crate::Context,
+    update: Arc<Mutex<UpdateStatus>>,
+    /// This launcher's path and whether it may replace itself.
+    install: (Option<PathBuf>, Install),
+    /// The automatic check was started (first frame).
+    update_started: bool,
+    /// Just updated from this version: offer to update the runtime.
+    runtime_offer: Option<String>,
     deck: bool,
     scale_applied: Option<bool>,
     page: Page,
@@ -100,6 +143,20 @@ pub struct App {
     xwin_licence: bool,
     toast: Option<(String, Color32, f64)>,
     pad: gamepad::Pad,
+    /// The safety rules' result for this machine.
+    safety: safety::Safety,
+    /// Why the machine is below the minimum (empty: it is not).
+    below: Vec<(&'static str, String)>,
+    /// Play was pressed with something to ask first: the run to start on
+    /// "Start anyway".
+    confirm: Option<Mode>,
+    /// "Start anyway" was chosen: not asked again until the launcher closes.
+    confirmed: bool,
+    dump: Arc<Mutex<DumpStatus>>,
+    /// `--screenshot`: where the PNG goes, and frames drawn so far.
+    screenshot: Option<PathBuf>,
+    shot_frames: u32,
+    shot_scroll: Option<f32>,
 }
 
 pub fn run(cli: Cli) -> anyhow::Result<()> {
@@ -113,6 +170,9 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         .unwrap_or(Page::Play);
     let size = if deck {
         [1280.0, 800.0]
+    } else if cli.screenshot.is_some() {
+        // Tall enough for a whole page in one picture.
+        [1180.0, 1500.0]
     } else {
         [1180.0, 780.0]
     };
@@ -128,14 +188,48 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     eframe::run_native(
         TITLE,
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(ctx, deck, page)))),
+        Box::new(move |_cc| {
+            let mut app = App::new(ctx, deck, page);
+            app.screenshot = cli.screenshot.clone();
+            app.shot_scroll = cli.screenshot_scroll;
+            if cli.preview_confirm && app.needs_asking() {
+                app.confirm = Some(Mode::Play);
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("the window could not open: {e}"))
 }
 
 impl App {
-    fn new(ctx: crate::Context, deck: bool, page: Page) -> App {
-        let rec = recommend::recommend(&ctx.specs);
+    fn new(mut ctx: crate::Context, deck: bool, page: Page) -> App {
+        let install = update::install_here();
+        let runtime_offer = ctx.cfg.updated_from.take();
+        if runtime_offer.is_some() {
+            let _ = ctx.cfg.save(&ctx.paths.data);
+        }
+        let status: Arc<Mutex<UpdateStatus>> = Default::default();
+        {
+            // Off the start-up path: leftovers of an update, and the source
+            // tree's state for the offer after one.
+            let (exe, tree, st) = (install.0.clone(), ctx.paths.source.clone(), status.clone());
+            let offer = runtime_offer.is_some();
+            std::thread::spawn(move || {
+                if let Some(exe) = exe {
+                    update::cleanup(&exe);
+                }
+                if offer && let Some(t) = tree {
+                    st.lock().unwrap().tree = Some(update::tree_state(&t));
+                }
+            });
+        }
+        let mut rec = recommend::recommend(&ctx.specs);
+        let safety = safety::apply(&mut rec, &ctx.specs, &ctx.cfg.safety_off);
+        let below = safety::below_minimum(&ctx.specs);
+        let dump = Arc::new(Mutex::new(DumpStatus {
+            report: ctx.dump_check(),
+            progress: None,
+        }));
         let saved = settings_io::read(&ctx.settings_path());
         let state = settings_io::state(&saved);
         let p = &ctx.paths;
@@ -158,6 +252,10 @@ impl App {
             s(&ctx.cfg.launch_log),
         ];
         App {
+            update: status,
+            install,
+            update_started: false,
+            runtime_offer,
             launch_edit,
             xwin_licence: false,
             ctx,
@@ -179,7 +277,92 @@ impl App {
             edit,
             toast: None,
             pad: gamepad::Pad::new(),
+            safety,
+            below,
+            confirm: None,
+            confirmed: false,
+            dump,
+            screenshot: None,
+            shot_frames: 0,
+            shot_scroll: None,
         }
+    }
+
+    /// The recommendation and the safety rules again (a rule turned on or off).
+    fn recompute(&mut self) {
+        let mut rec = recommend::recommend(&self.ctx.specs);
+        self.safety = safety::apply(&mut rec, &self.ctx.specs, &self.ctx.cfg.safety_off);
+        self.rec = rec;
+    }
+
+    /// Below the minimum, or a dump check that failed: Play asks first.
+    fn needs_asking(&self) -> bool {
+        !self.below.is_empty()
+            || self
+                .dump
+                .lock()
+                .unwrap()
+                .report
+                .as_ref()
+                .is_some_and(|r| !r.ok())
+    }
+
+    /// Safe mode's settings written (the old file kept), then Play.
+    fn start_safe_mode(&mut self, ui: &egui::Ui) {
+        match self.ctx.write_safe_mode() {
+            Ok(text) => {
+                self.state = settings_io::state(&text);
+                self.saved = text;
+                self.ctx.safe_mode = true;
+                self.start(ui, Mode::Play);
+            }
+            Err(e) => self.say(ui, format!("Safe mode settings not written: {e}"), BAD),
+        }
+    }
+
+    fn dismiss_last_run(&mut self) {
+        if let Some(l) = &mut self.ctx.cfg.last_run {
+            l.dismissed = true;
+            let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+        }
+    }
+
+    /// The dump's quick check again (unless a full one is running).
+    fn quick_dump_check(&mut self) {
+        let mut d = self.dump.lock().unwrap();
+        if d.progress.is_none() {
+            d.report = self.ctx.dump_check();
+        }
+    }
+
+    fn start_full_dump_check(&mut self, ui: &egui::Ui) {
+        let Some(game) = self.ctx.paths.game.clone() else {
+            self.say(ui, "Set the dump folder first.", WARN);
+            return;
+        };
+        let progress = Arc::new(dumpcheck::Progress::default());
+        self.dump.lock().unwrap().progress = Some(progress.clone());
+        let (status, egui_ctx) = (self.dump.clone(), ui.ctx().clone());
+        let sums_path = self.ctx.paths.data.join(dumpcheck::SUMS_FILE);
+        let data = self.ctx.paths.data.clone();
+        std::thread::spawn(move || {
+            let entries = dumpcheck::for_full(&data, &game);
+            let previous = std::fs::read_to_string(&sums_path).ok();
+            let (report, sums) =
+                dumpcheck::full(&game, &entries, previous.as_deref(), &progress, 4);
+            if let Some(sums) = sums {
+                if let Some(dir) = sums_path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(&sums_path, sums);
+            }
+            let mut s = status.lock().unwrap();
+            s.progress = None;
+            if !progress.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                s.report = Some(report);
+            }
+            egui_ctx.request_repaint();
+        });
     }
 
     fn say(&mut self, ui: &egui::Ui, text: impl Into<String>, color: Color32) {
@@ -226,6 +409,15 @@ impl App {
             self.say(ui, "Already running.", WARN);
             return;
         }
+        if mode != Mode::Warm && !self.confirmed {
+            self.quick_dump_check();
+            if self.needs_asking() {
+                self.confirm = Some(mode);
+                self.page = Page::Play;
+                return;
+            }
+        }
+        self.confirm = None;
         if mode != Mode::Warm
             && self.dirty()
             && let Err(e) = self.save_settings()
@@ -252,24 +444,38 @@ impl App {
             r.lines.push(format!("Starting: {}", plan.command_line()));
         }
         let (status, handle, egui_ctx) = (self.run.clone(), self.handle.clone(), ui.ctx().clone());
+        let safe_mode = std::mem::take(&mut self.ctx.safe_mode);
+        handle.clear_stopped();
         std::thread::spawn(move || {
             let push = |line: String| {
                 status.lock().unwrap().lines.push(line);
                 egui_ctx.request_repaint();
             };
+            let mut secs = 0;
             let result = launch::run(&plan, &handle, |e| match e {
                 launch::Event::Started { pid } => push(format!("Running (pid {pid})")),
-                launch::Event::Exited { code, seconds } => push(format!(
-                    "Exited after {seconds} s with {}",
-                    code.map_or("no code".into(), |c| format!("code {c}"))
-                )),
+                launch::Event::Exited { code, seconds } => {
+                    secs = seconds;
+                    push(format!(
+                        "Exited after {seconds} s with {}",
+                        code.map_or("no code".into(), |c| format!("code {c}"))
+                    ))
+                }
                 launch::Event::Restarting { count } => {
                     push(format!("Auto restart {count}: applying changed settings"))
                 }
                 launch::Event::Failed(m) => push(m),
             });
+            let judged = match (&result, mode) {
+                (Ok(code), Mode::Play | Mode::Diag(_)) => {
+                    let log = logs::tail(&plan.log, 4 << 20).unwrap_or_default();
+                    Some(recovery::judge(&log, *code, secs, handle.stopped(), safe_mode))
+                }
+                _ => None,
+            };
             let mut s = status.lock().unwrap();
             s.running = false;
+            s.judged = judged;
             match result {
                 Ok(code) => {
                     s.last_code = Some(code);
@@ -284,6 +490,19 @@ impl App {
     /// After a warm run: remember the build it was for.
     fn settle_runs(&mut self) {
         let mut r = self.run.lock().unwrap();
+        if let Some(j) = r.judged.take() {
+            // Shown on the Status card until the next run.
+            r.lines.push(j.headline());
+            if j.outcome == crate::recovery::Outcome::Ok
+                && j.reached_world
+                && let Some(game) = &self.ctx.paths.game
+                && dumpcheck::learn(&self.ctx.paths.data, game).unwrap_or(false)
+            {
+                r.lines.push("The dump's files were noted for later checks.".to_owned());
+            }
+            self.ctx.cfg.last_run = Some(j);
+            let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+        }
         if r.warm_ok {
             r.warm_ok = false;
             let exe = r.exe.clone();
@@ -463,6 +682,363 @@ impl App {
         });
     }
 
+    // ---- updates ---------------------------------------------------------
+
+    /// Asks GitHub for a newer launcher in a thread. `manual`: the button
+    /// (ignores the skipped version and says when it is up to date).
+    fn check_update(&mut self, egui_ctx: &egui::Context, manual: bool) {
+        let channel = update::Channel::from_config(self.ctx.cfg.update_channel.as_deref());
+        let skip = if manual {
+            None
+        } else {
+            self.ctx.cfg.update_skip.clone()
+        };
+        {
+            let mut u = self.update.lock().unwrap();
+            if u.checking || u.installing {
+                return;
+            }
+            u.checking = true;
+            u.manual = manual;
+            if manual {
+                u.later = false;
+            }
+        }
+        let (st, egui_ctx) = (self.update.clone(), egui_ctx.clone());
+        std::thread::spawn(move || {
+            let res = update::check(channel, skip.as_deref());
+            let mut u = st.lock().unwrap();
+            u.checking = false;
+            match res {
+                Ok(Found::Newer(r)) => {
+                    u.result = Some((format!("{} is available.", r.tag_name), ACCENT));
+                    u.found = Some(r);
+                    u.reached = Some(update::now_secs());
+                }
+                Ok(Found::UpToDate(latest)) => {
+                    u.found = None;
+                    let latest = latest
+                        .map(|t| format!(" (newest release: {t})"))
+                        .unwrap_or_default();
+                    u.result = Some((format!("Up to date{latest}."), GOOD));
+                    u.reached = Some(update::now_secs());
+                }
+                Err(e) => {
+                    let text = format!("Could not check for updates: {e:#}");
+                    // A refusal (rate limit, an error page) still counts as a
+                    // check; being offline does not.
+                    if text.contains("GitHub answered") || text.contains("limit") {
+                        u.reached = Some(update::now_secs());
+                    }
+                    u.result = Some((text, if u.manual { WARN } else { MUTED }));
+                }
+            }
+            egui_ctx.request_repaint();
+        });
+    }
+
+    /// Downloads, verifies and installs the release in a thread.
+    fn start_update(&mut self, egui_ctx: &egui::Context) {
+        let (Some(exe), Install::Replaceable) = self.install.clone() else {
+            return;
+        };
+        let rel = {
+            let mut u = self.update.lock().unwrap();
+            let Some(rel) = u.found.clone() else { return };
+            if u.installing {
+                return;
+            }
+            u.installing = true;
+            u.error = None;
+            u.progress = Some((0, None));
+            rel
+        };
+        let (st, egui_ctx) = (self.update.clone(), egui_ctx.clone());
+        std::thread::spawn(move || {
+            let st2 = st.clone();
+            let ctx2 = egui_ctx.clone();
+            let res = update::install(&rel, &exe, move |n, total| {
+                st2.lock().unwrap().progress = Some((n, total));
+                ctx2.request_repaint();
+            });
+            let mut u = st.lock().unwrap();
+            u.installing = false;
+            match res {
+                Ok(_) => u.installed = Some(rel.tag_name.clone()),
+                Err(e) => u.error = Some(format!("{e:#}")),
+            }
+            egui_ctx.request_repaint();
+        });
+    }
+
+    /// Into the new launcher: remembered where it came from, so it offers
+    /// to update the runtime.
+    fn restart_into_update(&mut self, ui: &egui::Ui) {
+        let Some(exe) = self.install.0.clone() else {
+            return;
+        };
+        self.ctx.cfg.updated_from = Some(env!("CARGO_PKG_VERSION").to_owned());
+        let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+        if let Err(e) = update::restart(&exe) {
+            self.ctx.cfg.updated_from = None;
+            let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+            self.say(
+                ui,
+                format!("{e:#}: start the launcher again yourself."),
+                BAD,
+            );
+        }
+    }
+
+    /// git pull --ff-only in the public checkout, into the build log, then
+    /// the toolchain check; the build follows in `settle_update`.
+    fn start_pull(&mut self, ui: &egui::Ui) {
+        let Some(tree) = self.ctx.paths.source.clone() else {
+            return;
+        };
+        {
+            let mut b = self.build.lock().unwrap();
+            if b.running {
+                return;
+            }
+            b.running = true;
+            b.lines.clear();
+            b.progress = None;
+            b.result = None;
+            b.lines.push((
+                format!("git pull --ff-only in {}", tree.display()),
+                LineKind::Normal,
+            ));
+        }
+        self.runtime_offer = None;
+        self.page = Page::Build;
+        let preferred = self.ctx.cfg.build_box.clone();
+        let (build_st, upd, egui_ctx) = (self.build.clone(), self.update.clone(), ui.ctx().clone());
+        std::thread::spawn(move || {
+            let st = build_st.clone();
+            let ctx2 = egui_ctx.clone();
+            let ok = build::run(update::pull_command(&tree), move |e| {
+                if let BuildEvent::Line(l, k) = e {
+                    st.lock().unwrap().lines.push((l, k));
+                    ctx2.request_repaint();
+                }
+            });
+            let t = ok.then(|| build::check(preferred.as_deref()));
+            {
+                let mut b = build_st.lock().unwrap();
+                b.running = false;
+                if let Some(t) = t {
+                    b.toolchain = Some(t);
+                } else {
+                    b.lines.push((
+                        "git pull failed: nothing was built.".into(),
+                        LineKind::Error,
+                    ));
+                }
+            }
+            upd.lock().unwrap().pulled = Some(ok);
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn settle_update(&mut self, ui: &egui::Ui) {
+        if !self.update_started {
+            self.update_started = true;
+            let cfg = &self.ctx.cfg;
+            let due = cfg
+                .update_last_check
+                .is_none_or(|t| update::now_secs().saturating_sub(t) >= update::CHECK_EVERY_SECS);
+            if cfg.update_check != Some(false) && due {
+                self.check_update(ui.ctx(), false);
+            }
+        }
+        let (reached, pulled) = {
+            let mut u = self.update.lock().unwrap();
+            (u.reached.take(), u.pulled.take())
+        };
+        if let Some(t) = reached {
+            self.ctx.cfg.update_last_check = Some(t);
+            let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+        }
+        if pulled == Some(true) {
+            self.start_build(ui, Profile::Release);
+        }
+    }
+
+    /// "VIctory vX.Y is available": on top of every page.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let (found, installing, progress, installed, error) = {
+            let u = self.update.lock().unwrap();
+            if u.later && u.installed.is_none() {
+                return;
+            }
+            (
+                u.found.clone(),
+                u.installing,
+                u.progress,
+                u.installed.clone(),
+                u.error.clone(),
+            )
+        };
+        let Some(rel) = found else { return };
+        let scale = theme::Scale::new(self.deck);
+        let egui_ctx = ui.ctx().clone();
+        theme::card()
+            .stroke(Stroke::new(1.0, ACCENT))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("VIctory {} is available", rel.tag_name))
+                        .size(scale.heading)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                Self::muted(
+                    ui,
+                    &format!("You have launcher {}.", env!("CARGO_PKG_VERSION")),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("release-notes")
+                    .max_height(if self.deck { 150.0 } else { 190.0 })
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(rel.notes()).color(TEXT)).wrap());
+                    });
+                ui.add_space(8.0);
+                if let Some(tag) = &installed {
+                    ui.label(
+                        RichText::new(format!(
+                            "Installed {tag} (verified). The previous launcher is kept as .old."
+                        ))
+                        .color(GOOD),
+                    );
+                    ui.horizontal(|ui| {
+                        let running = self.run.lock().unwrap().running;
+                        if running {
+                            Self::muted(ui, "Restart the launcher once the game is closed.");
+                        }
+                        if self.button(ui, "Restart now").clicked() {
+                            self.restart_into_update(ui);
+                        }
+                    });
+                    return;
+                }
+                if installing {
+                    let (n, total) = progress.unwrap_or((0, None));
+                    let mb = |b: u64| b as f32 / 1_048_576.0;
+                    let text = match total {
+                        Some(t) => format!("Downloading {:.1} of {:.1} MB", mb(n), mb(t)),
+                        None => format!("Downloading {:.1} MB", mb(n)),
+                    };
+                    let frac = total.map_or(0.0, |t| n as f32 / t.max(1) as f32);
+                    ui.add(egui::ProgressBar::new(frac).text(text));
+                    return;
+                }
+                if let Some(e) = &error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("The update failed: {e}")).color(BAD),
+                        )
+                        .wrap(),
+                    );
+                }
+                let manual = match &self.install.1 {
+                    Install::Replaceable => None,
+                    Install::Manual(why) => Some(why.clone()),
+                };
+                if let Some(why) = &manual {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Not updating in place: {why}.")).color(WARN),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    match &manual {
+                        None => {
+                            if self.button(ui, "Update now").clicked() {
+                                self.start_update(&egui_ctx);
+                            }
+                        }
+                        Some(_) => {
+                            if self.button(ui, "Download").clicked() {
+                                open_url(&rel.page());
+                            }
+                        }
+                    }
+                    if self.button(ui, "Later").clicked() {
+                        self.update.lock().unwrap().later = true;
+                    }
+                    if self.button(ui, "Skip this version").clicked() {
+                        self.ctx.cfg.update_skip = Some(rel.tag_name.clone());
+                        let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+                        let mut u = self.update.lock().unwrap();
+                        u.found = None;
+                        u.result = Some((format!("Skipping {}.", rel.tag_name), MUTED));
+                    }
+                    if manual.is_none() && self.button(ui, "Release page").clicked() {
+                        open_url(&rel.page());
+                    }
+                });
+            });
+        ui.add_space(10.0);
+    }
+
+    /// After an update: the game runtime is built from source, so offer to
+    /// update the tree (only a clean public checkout) or say to rebuild.
+    fn runtime_card(&mut self, ui: &mut egui::Ui) {
+        let Some(from) = self.runtime_offer.clone() else {
+            return;
+        };
+        let tree_state = self.update.lock().unwrap().tree.clone();
+        theme::card().stroke(Stroke::new(1.0, GOOD)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("Launcher updated: {from} to {}", env!("CARGO_PKG_VERSION")))
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            let source = self.ctx.paths.source.clone();
+            let mut pull = false;
+            match (&source, &tree_state) {
+                (None, _) => {
+                    ui.add(egui::Label::new(format!(
+                        "Update the game runtime too: build victory.exe from the matching source ({RELEASES_URL}), see docs/building.md.",
+                        RELEASES_URL = update::RELEASES_URL
+                    )).wrap());
+                }
+                (Some(_), None) => Self::muted(ui, "Looking at the source tree..."),
+                (Some(t), Some(Tree::PublicMain)) => {
+                    ui.add(egui::Label::new(format!(
+                        "Update the game runtime too? {} is a clean checkout of the public repository's main: the launcher can pull the new source and rebuild victory.exe.",
+                        t.display()
+                    )).wrap());
+                    pull = true;
+                }
+                (Some(t), Some(Tree::Other(why))) => {
+                    ui.add(egui::Label::new(format!(
+                        "Rebuild victory.exe for the new version yourself: the launcher leaves {} alone because {why}. Update it, then use the Build page.",
+                        t.display()
+                    )).wrap());
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if pull && self.button(ui, "Pull and rebuild").clicked() {
+                    self.start_pull(ui);
+                }
+                if source.is_some() && !pull && self.button(ui, "Build page").clicked() {
+                    self.page = Page::Build;
+                }
+                if self.button(ui, if pull { "Not now" } else { "Dismiss" }).clicked() {
+                    self.runtime_offer = None;
+                }
+            });
+        });
+        ui.add_space(10.0);
+    }
+
     // ---- pieces ----------------------------------------------------------
 
     fn heading(&self, ui: &mut egui::Ui, text: &str) {
@@ -616,6 +1192,10 @@ impl App {
         });
         ui.add_space(12.0);
 
+        // What the machine cannot do, a damaged dump, the last crash:
+        // before anything is started.
+        self.safety_cards(ui);
+
         // Run mode, warming, status.
         ui.columns(2, |cols| {
             theme::card().show(&mut cols[0], |ui| {
@@ -682,9 +1262,20 @@ impl App {
                     );
                 }
                 if let Some(code) = r.last_code {
-                    let crash = r.log.as_deref().and_then(crash_line);
+                    let last = self.ctx.cfg.last_run.as_ref().filter(|l| l.outcome.failed());
                     let (t, c) = match code {
-                        _ if crash.is_some() => (format!("Crashed: {} (see Logs)", crash.unwrap_or_default()), WARN),
+                        _ if last.is_some() => {
+                            let l = last.unwrap();
+                            let what = if l.outcome == recovery::Outcome::Crashed {
+                                "Crashed"
+                            } else {
+                                "Did not reach the world"
+                            };
+                            (
+                                format!("{what}: {}", l.key_line.as_deref().unwrap_or("see Logs")),
+                                BAD,
+                            )
+                        }
                         Some(0) => ("Exited normally".to_owned(), GOOD),
                         Some(c) => (format!("Exited with code {c} (see Logs)"), WARN),
                         None => ("Ended without an exit code".to_owned(), WARN),
@@ -773,6 +1364,284 @@ impl App {
                 ui.add_space(2.0);
             }
         });
+        ui.add_space(12.0);
+        self.safety_rules_card(ui);
+    }
+
+    fn safety_cards(&mut self, ui: &mut egui::Ui) {
+        let support = crate::support::support(&self.ctx.specs);
+        if !self.below.is_empty() {
+            theme::card().stroke(Stroke::new(1.5, BAD)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Below the minimum for this game")
+                        .strong()
+                        .color(BAD),
+                );
+                for (_, why) in &self.below {
+                    ui.label(RichText::new(format!("• {why}")).color(TEXT));
+                }
+                Self::muted(
+                    ui,
+                    &format!(
+                        "The minimum: {}. Started anyway it would most likely crash at its start or show a broken world: Play asks first.",
+                        safety::minimum_line()
+                    ),
+                );
+            });
+            ui.add_space(8.0);
+        } else if let crate::support::Verdict::Untested(why) = &support.verdict {
+            ui.label(RichText::new(format!("Untested here: {why}")).color(WARN));
+            ui.add_space(6.0);
+        }
+
+        // The dump.
+        let report = self.dump.lock().unwrap().report.clone();
+        if let Some(r) = report.filter(|r| !r.problems.is_empty()) {
+            let serious = !r.ok();
+            let color = if serious { BAD } else { WARN };
+            theme::card().stroke(Stroke::new(1.5, color)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = if serious {
+                    "Game files damaged or incomplete"
+                } else {
+                    "Game files differ from when the game last ran well"
+                };
+                ui.label(RichText::new(title).strong().color(color));
+                Self::muted(ui, &r.summary());
+                for p in r.problems.iter().take(6) {
+                    ui.label(RichText::new(format!("• {}", p.line())).color(TEXT));
+                }
+                if r.problems.len() > 6 {
+                    Self::muted(ui, &format!("and {} more (System page)", r.problems.len() - 6));
+                }
+                if serious {
+                    Self::muted(
+                        ui,
+                        "The title crashes within a second on a damaged file, before its own notice can be seen: copy those files again.",
+                    );
+                }
+                if self.button(ui, "Open System page").clicked() {
+                    self.page = Page::System;
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        // Play was pressed with the above: ask.
+        if let Some(mode) = self.confirm {
+            let mut go = false;
+            theme::card().stroke(Stroke::new(1.5, ACCENT)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Start anyway?").strong().color(TEXT));
+                Self::muted(
+                    ui,
+                    "The launcher found the problems above. The game will most likely crash; logs and a crash report are kept either way.",
+                );
+                ui.horizontal(|ui| {
+                    if self.button(ui, "Start anyway").clicked() {
+                        go = true;
+                    }
+                    if self.button(ui, "Cancel").clicked() {
+                        self.confirm = None;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if go {
+                self.confirmed = true;
+                self.confirm = None;
+                self.start(ui, mode);
+            }
+        }
+
+        // The last run crashed: Safe mode.
+        let running = self.run.lock().unwrap().running;
+        if let Some(last) = self
+            .ctx
+            .cfg
+            .last_run
+            .clone()
+            .filter(|l| l.offer_safe_mode() && !running)
+        {
+            let (mut safe, mut as_set, mut dismiss, mut files) = (false, false, false, false);
+            theme::card().stroke(Stroke::new(1.5, WARN)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(last.headline()).strong().color(WARN));
+                if let Some(line) = &last.key_line {
+                    let color = if last.damaged_file.is_some() { BAD } else { TEXT };
+                    ui.label(RichText::new(line).monospace().color(color));
+                }
+                if last.damaged_file.is_some() {
+                    ui.label(
+                        RichText::new(
+                            "The game files look damaged: check them (System page) before changing settings.",
+                        )
+                        .color(BAD),
+                    );
+                }
+                Self::muted(
+                    ui,
+                    &format!(
+                        "Safe mode: preset {}, no frame generation, no unified memory, every other setting at its default, no windows in mapped card memory. Your settings.cfg is kept beside it ({}).",
+                        recovery::SAFE_PRESET,
+                        recovery::BACKUP_SUFFIX
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    safe = self.button(ui, "Play in Safe mode").clicked();
+                    as_set = self.button(ui, "Play as set").clicked();
+                    if last.damaged_file.is_some() {
+                        files = self.button(ui, "Check game files").clicked();
+                    }
+                    dismiss = self.button(ui, "Dismiss").clicked();
+                });
+            });
+            ui.add_space(8.0);
+            if safe {
+                self.dismiss_last_run();
+                self.start_safe_mode(ui);
+            } else if as_set {
+                self.dismiss_last_run();
+                self.start(ui, Mode::Play);
+            } else if files {
+                self.page = Page::System;
+            } else if dismiss {
+                self.dismiss_last_run();
+            }
+        }
+
+        // Warnings: the rules' and the settings'.
+        let mut warned = false;
+        for h in self.safety.warnings() {
+            ui.label(RichText::new(format!("! {}", h.reason)).color(WARN));
+            warned = true;
+        }
+        for n in safety::check_settings(&self.state, &self.ctx.specs) {
+            ui.label(RichText::new(format!("! Your settings: {n}")).color(WARN));
+            warned = true;
+        }
+        if warned {
+            ui.add_space(8.0);
+        }
+    }
+
+    fn safety_rules_card(&mut self, ui: &mut egui::Ui) {
+        if self.safety.hits.is_empty() {
+            return;
+        }
+        let hits = self.safety.hits.clone();
+        let mut toggled: Option<(&'static str, bool)> = None;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Safety rules for this machine").strong().color(TEXT));
+            Self::muted(
+                ui,
+                "Part of the recommendation above; switches go into the game's environment at each start. Untick one to leave it out.",
+            );
+            ui.add_space(4.0);
+            for h in &hits {
+                egui::Frame::new()
+                    .fill(PANEL_HI)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            let mut on = !h.off;
+                            let r = ui.checkbox(&mut on, RichText::new(h.id).strong().monospace());
+                            theme::focus_ring(ui, &r);
+                            if r.changed() {
+                                toggled = Some((h.id, on));
+                            }
+                            let what = if h.changes.is_empty() {
+                                "warning".to_owned()
+                            } else {
+                                h.changes.join("; ")
+                            };
+                            let color = if h.off { MUTED } else { ACCENT_HOVER };
+                            ui.label(RichText::new(what).color(color).monospace());
+                        });
+                        ui.label(RichText::new(h.reason).color(MUTED));
+                    });
+                ui.add_space(2.0);
+            }
+        });
+        if let Some((id, on)) = toggled {
+            let off = &mut self.ctx.cfg.safety_off;
+            off.retain(|o| o != id);
+            if !on {
+                off.push(id.to_owned());
+            }
+            let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+            self.recompute();
+        }
+    }
+
+    fn dump_card(&mut self, ui: &mut egui::Ui) {
+        self.heading(ui, "Game files");
+        let (report, progress) = {
+            let d = self.dump.lock().unwrap();
+            (d.report.clone(), d.progress.clone())
+        };
+        let mut quick = false;
+        let mut full = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if self.ctx.paths.game.is_none() {
+                Self::muted(ui, "Set the dump folder below to check it.");
+                return;
+            }
+            match &report {
+                Some(r) => {
+                    let color = if r.problems.is_empty() {
+                        GOOD
+                    } else if r.ok() {
+                        WARN
+                    } else {
+                        BAD
+                    };
+                    ui.label(RichText::new(r.summary()).color(color));
+                    for p in &r.problems {
+                        ui.label(RichText::new(format!("• {}", p.line())).color(TEXT));
+                    }
+                }
+                None => Self::muted(ui, "Not checked yet."),
+            }
+            if let Some(p) = &progress {
+                let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+                let done = p.done.load(std::sync::atomic::Ordering::Relaxed);
+                let total = p.total.load(std::sync::atomic::Ordering::Relaxed);
+                ui.add(egui::ProgressBar::new(p.fraction()).text(format!(
+                    "{:.1} of {:.1} GB · {}",
+                    gb(done),
+                    gb(total),
+                    p.current.lock().unwrap()
+                )));
+                if self.button(ui, "Stop the full check").clicked() {
+                    p.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    quick = self.button(ui, "Check sizes").clicked();
+                    full = self
+                        .button(ui, "Full check (reads the whole dump)")
+                        .clicked();
+                });
+            }
+            Self::muted(
+                ui,
+                "Nothing about the game's files comes with the launcher. Until the game has run well here once, only the entry files are looked at; that run notes the names and sizes of your dump's files in your data folder, and later checks go by that. The full check reads every byte (a disk error shows) and keeps SHA-256 sums in the data folder; the next one names files that changed.",
+            );
+        });
+        if quick {
+            self.quick_dump_check();
+        }
+        if full {
+            self.start_full_dump_check(ui);
+        }
+        ui.add_space(12.0);
     }
 
     // ---- Settings --------------------------------------------------------
@@ -977,7 +1846,15 @@ impl App {
 
     fn system_page(&mut self, ui: &mut egui::Ui) {
         self.heading(ui, "This machine");
-        let lines = self.ctx.specs.lines();
+        let mut lines = self.ctx.specs.lines();
+        // Which way title memory will go, from the setting as it is now.
+        let um_setting =
+            settings_io::value(&self.state, "unified_memory").unwrap_or_else(|| "auto".into());
+        let (um_way, um_why) = crate::support::unified(&self.ctx.specs, &um_setting);
+        lines.push((
+            "Unified memory".into(),
+            format!("{}: {um_why}", um_way.name()),
+        ));
         let (hw, sw): (Vec<_>, Vec<_>) = lines.into_iter().partition(|(k, _)| {
             k.starts_with("CPU") || k.starts_with("Memory") || k.starts_with("GPU")
         });
@@ -985,6 +1862,7 @@ impl App {
         ui.add_space(8.0);
         Self::kv_card(ui, "System and screen", &sw);
         ui.add_space(12.0);
+        self.dump_card(ui);
         self.heading(ui, "Paths");
         let labels = [
             ("Dump folder", "The folder holding game_scarlett_master.exe"),
@@ -1487,8 +2365,72 @@ impl App {
             ui.label("Finds this machine's best settings, builds the runtime from source, and starts it: natively on Windows, through Proton on Linux and SteamOS.");
             ui.label("Settings are read and written with the runtime's own settings code: every setting and preset it knows appears here.");
             ui.add_space(8.0);
-            Self::muted(ui, "Licence: GPL-3.0-or-later. Built with egui/eframe and gilrs.");
+            Self::muted(ui, "Licence: GPL-3.0-or-later. Built with egui/eframe, gilrs, ureq/rustls and others (CREDITS.md).");
             Self::muted(ui, "No game files are included: it runs your own dump.");
+        });
+        ui.add_space(10.0);
+        self.updates_card(ui);
+    }
+
+    fn updates_card(&mut self, ui: &mut egui::Ui) {
+        let (checking, result) = {
+            let u = self.update.lock().unwrap();
+            (u.checking, u.result.clone())
+        };
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Updates").strong().color(TEXT));
+            ui.add_space(4.0);
+            Self::muted(ui, &format!("From the public releases: {}", update::RELEASES_URL));
+            match &self.install.1 {
+                Install::Replaceable => Self::muted(ui, "Updates replace this launcher in place (the previous one is kept as .old); settings and saves are not touched."),
+                Install::Manual(why) => {
+                    ui.add(egui::Label::new(RichText::new(format!("Updates are shown with a download link, not installed: {why}.")).color(WARN)).wrap());
+                }
+            }
+            ui.add_space(4.0);
+            let mut auto = self.ctx.cfg.update_check != Some(false);
+            let mut changed = false;
+            if ui.checkbox(&mut auto, "Check for updates automatically (at most once a day)").changed() {
+                self.ctx.cfg.update_check = Some(auto);
+                changed = true;
+            }
+            let mut beta = update::Channel::from_config(self.ctx.cfg.update_channel.as_deref()) == update::Channel::Beta;
+            if ui.checkbox(&mut beta, "Beta channel: include prereleases").changed() {
+                self.ctx.cfg.update_channel = beta.then(|| "beta".to_owned());
+                changed = true;
+            }
+            if changed {
+                let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let label = if checking { "Checking..." } else { "Check for updates" };
+                if self.button(ui, label).clicked() && !checking {
+                    let c = ui.ctx().clone();
+                    self.check_update(&c, true);
+                }
+                if let Some(skip) = self.ctx.cfg.update_skip.clone()
+                    && self.button(ui, &format!("Stop skipping {skip}")).clicked()
+                {
+                    self.ctx.cfg.update_skip = None;
+                    let _ = self.ctx.cfg.save(&self.ctx.paths.data);
+                }
+            });
+            if let Some((text, color)) = result {
+                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            }
+            if let Some(t) = self.ctx.cfg.update_last_check {
+                let ago = update::now_secs().saturating_sub(t);
+                let ago = if ago < 3600 {
+                    format!("{} min ago", ago / 60)
+                } else if ago < 172_800 {
+                    format!("{} h ago", ago / 3600)
+                } else {
+                    format!("{} days ago", ago / 86_400)
+                };
+                Self::muted(ui, &format!("Last automatic check: {ago}."));
+            }
         });
     }
 }
@@ -1527,6 +2469,21 @@ impl eframe::App for App {
         }
         self.settle_runs();
         self.settle_build();
+        self.settle_update(ui);
+        if let Some(path) = self.screenshot.clone() {
+            self.shot_frames += 1;
+            ctx.request_repaint();
+            if self.shot_frames == 30 {
+                let c = ctx.clone();
+                ctx.request_screenshot(move |image| {
+                    if let Err(e) = write_png(&path, &image) {
+                        eprintln!("screenshot not written: {e}");
+                    }
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                    c.request_repaint();
+                });
+            }
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) && !self.run.lock().unwrap().running {
             self.start(ui, Mode::Play);
         }
@@ -1552,15 +2509,21 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(26, 20)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
-                        Page::Play => self.play_page(ui),
-                        Page::Settings => self.settings_page(ui),
-                        Page::System => self.system_page(ui),
-                        Page::Build => self.build_page(ui),
-                        Page::Logs => self.logs_page(ui),
-                        Page::About => self.about_page(ui),
+                let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if let Some(y) = self.shot_scroll.filter(|_| self.shot_frames > 5) {
+                    area = area.vertical_scroll_offset(y);
+                }
+                area.show(ui, |ui| {
+                        self.update_banner(ui);
+                        self.runtime_card(ui);
+                        match self.page {
+                            Page::Play => self.play_page(ui),
+                            Page::Settings => self.settings_page(ui),
+                            Page::System => self.system_page(ui),
+                            Page::Build => self.build_page(ui),
+                            Page::Logs => self.logs_page(ui),
+                            Page::About => self.about_page(ui),
+                        }
                     });
             });
         // The toast.
@@ -1618,6 +2581,17 @@ fn arrow_button(ui: &mut egui::Ui, left: bool) -> egui::Response {
     r
 }
 
+/// The release page in the browser (only ever the public repository's).
+fn open_url(url: &str) {
+    if !url.starts_with(update::REPO_URL) {
+        return;
+    }
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
 fn open_folder(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
     #[cfg(windows)]
@@ -1642,27 +2616,45 @@ fn install_desktop_entry() -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// The game's crash line in the tail of its log, if it crashed: a wrapper
-/// script may still exit with 0 (an unhandled exception, a lost device, a
-/// panic).
-fn crash_line(log: &std::path::Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(log).ok()?;
-    let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024))).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .rev()
-        .find(|l| {
-            l.contains("unhandled exception") || l.contains("panicked at") || l.contains("device removed") || l.contains("0x887A0005")
-        })
-        .map(|l| {
-            let l = l.trim();
-            let l = l.split("VIctory: ").last().unwrap_or(l);
-            l.chars().take(90).collect()
-        })
+/// A PNG of a screenshot (`--screenshot`): RGBA, no filter, zlib.
+fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    use std::io::Write;
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend(crc(&body).to_be_bytes());
+    }
+    let [w, h] = image.size;
+    let rgba = image.as_raw();
+    let mut raw = Vec::with_capacity((w * 4 + 1) * h);
+    for row in rgba.chunks(w * 4) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&raw)?;
+    let idat = z.finish()?;
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend((w as u32).to_be_bytes());
+    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out)
 }
 
 /// Puts text on the clipboard: egui's own, and on Linux also `wl-copy` /

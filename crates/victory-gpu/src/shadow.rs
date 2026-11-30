@@ -3839,6 +3839,17 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// `n` more of `what` for this copy (`crate::who`, `VICTORY_COPY_WHO`).
+    pub(crate) fn who(&self, what: usize, n: u64) {
+        if !crate::who::on() {
+            return;
+        }
+        let kind = if self.card.is_some() { crate::who::CARD } else { 0 }
+            | if self.wc.load(Ordering::Relaxed) == 2 { crate::who::WC } else { 0 }
+            | if self.window { crate::who::WINDOW } else { 0 };
+        crate::who::add(self.start, self.len, kind, what, n);
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
         address.checked_sub(self.start).filter(|&at| at < self.len)
@@ -3998,10 +4009,13 @@ impl Shadow {
         if crate::wc::may_leave(self.card.is_some(), self.len) && self.write_combined() {
             self.written.store(true, Ordering::Relaxed);
             crate::wc::LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            self.who(crate::who::DECLARED, len.min(self.left(address)));
+            self.who(crate::who::LEFT, len.min(self.left(address)));
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        self.who(crate::who::DECLARED, len);
         // (`VICTORY_GPU_BACK_MAX_KB`, an experiment, off) A range over the
         // limit is not declared: what shaders write there stays in the copy.
         if back_max().is_some_and(|most| len > most) {
@@ -4214,6 +4228,7 @@ impl Shadow {
     /// [`Shadow::copy_back_with`] counts it.
     pub(crate) fn relay_compared(&self, address: usize, len: usize) {
         let (from, to) = self.inside(address, len);
+        self.who(crate::who::LOOKED, (to - from) as u64);
         self.compared(from, to);
     }
 
@@ -4698,6 +4713,13 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let copied = self.update_counted(address, len);
+        self.who(crate::who::REFRESHED, copied as u64);
+        copied
+    }
+
+    /// [`Shadow::update`], before it is counted for `crate::who`.
+    fn update_counted(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -5705,6 +5727,7 @@ impl Shadow {
             }
             put += merged;
         }
+        self.who(crate::who::NEW, put);
         put
     }
 
@@ -5731,7 +5754,10 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        self.who(crate::who::FLAGGED, 1);
+        self.who(crate::who::NEW, put);
+        put
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this

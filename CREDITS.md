@@ -149,6 +149,23 @@ the title's menu keys, a click to capture it again, the bindings as a
 setting (`mouse_bindings`), the right stick and the mouse keys in the
 bindings file, and the `VICTORY_MNK_TEST` hook.
 
+## Launcher updates
+
+The launcher's updater (`apps/launcher/src/update.rs`) uses these crates, all
+under licences compatible with GPL-3.0:
+
+| Crate | Use | Licence |
+|---|---|---|
+| [ureq](https://github.com/algesten/ureq) | HTTPS requests | MIT OR Apache-2.0 |
+| [rustls](https://github.com/rustls/rustls), rustls-webpki, rustls-pki-types | TLS, no OpenSSL | Apache-2.0 OR ISC OR MIT; ISC; MIT OR Apache-2.0 |
+| [ring](https://github.com/briansmith/ring), untrusted | rustls's cryptography | Apache-2.0 AND ISC; ISC |
+| [webpki-roots](https://github.com/rustls/webpki-roots) | Mozilla's root certificates | CDLA-Permissive-2.0 |
+| [serde_json](https://github.com/serde-rs/json) | the releases list | MIT OR Apache-2.0 |
+| [sha2](https://github.com/RustCrypto/hashes) (and digest, subtle and the other RustCrypto helpers) | SHA-256 of the downloads | MIT OR Apache-2.0; subtle BSD-3-Clause |
+| [semver](https://github.com/dtolnay/semver) | comparing versions | MIT OR Apache-2.0 |
+| [flate2](https://github.com/rust-lang/flate2-rs), [tar](https://github.com/alexcrichton/tar-rs) | the Linux `.tar.gz` | MIT OR Apache-2.0 |
+| [zip](https://github.com/zip-rs/zip2) | the Windows `.zip` | MIT |
+
 ## Ideas from eikkapine/victory-amd (RAZDA4A-XEN dev)
 
 [eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) re-exports
@@ -169,6 +186,15 @@ written anew here:
   once, from the last list that copied it.
 - **`VICTORY_JOIN_BARRIERS`**: host state changes and the title's barriers
   held and sent in one `ResourceBarrier` (`host/rec.rs`).
+
+## Ports of fork pull requests
+
+- **Marvisak/VIctory #2401** (Mumogg), as adapted upstream by pablogonz12
+  (a2f2498b): the Wine `ExitProcess` hook that makes a host driver compiler
+  crash cost one pipeline instead of the run
+  ([`pipeline/wine.rs`](crates/victory-gpu/src/pipeline/wine.rs)), fitted to
+  our pipeline workers (screen workers, the slow ones' count, a second thread
+  waiting for a lost pipeline).
 
 ## Read and compared against
 

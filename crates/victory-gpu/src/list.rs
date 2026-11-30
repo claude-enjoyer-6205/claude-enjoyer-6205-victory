@@ -1217,6 +1217,13 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        // (For `crate::texture::upload_submitted`: from this list's
+        // submission on, an upload of it from title memory runs behind
+        // the copy.)
+        if crate::texture::title_written(to) {
+            let at = dst.resource as usize;
+            list.defer_host(move || crate::texture::copied_submitted(at));
+        }
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;

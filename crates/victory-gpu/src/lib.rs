@@ -35,12 +35,22 @@ mod titleaudit;
 /// Where the title's main image is mapped (set by the HLE; 0 before): the
 /// diagnostics read title globals by their image offsets.
 pub static TITLE_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's image is mapped ([`TITLE_IMAGE`] set): the game settings
+/// that are set are written into its settings collection before its
+/// settings apply runs.
+pub fn title_image_mapped() {
+    #[cfg(windows)]
+    titleknobs::early();
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
 mod lodknob;
 #[cfg(windows)]
 mod titleknobs;
+#[cfg(windows)]
+mod titleseq;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -140,6 +150,8 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod wc;
+/// Which host copies the copying is for (`VICTORY_COPY_WHO`).
+mod who;
 #[cfg(windows)]
 mod texback;
 /// `memcmp` of our own for the whole program (`VICTORY_MEMCMP_SSE2=1`).
@@ -151,6 +163,14 @@ pub mod um;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// What this thread is doing in the host driver now, if it is making or
+/// loading a pipeline: for the thread's crash report, which then names the
+/// pipeline and its shaders.
+#[cfg(windows)]
+pub fn thread_doing() -> Option<String> {
+    pipeline::library::doing()
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

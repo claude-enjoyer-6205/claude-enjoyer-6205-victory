@@ -804,7 +804,7 @@ mod tests {
             let Some(s) = crate::SETTINGS.iter().find(|s| s.env == t.env) else {
                 continue;
             };
-            assert_eq!(s.section, "Game graphics", "{}", s.key);
+            assert!(s.section == "Game graphics" || s.section.starts_with("Game settings (advanced)"), "{}", s.key);
             assert_eq!(s.default, GAME, "{}", s.key);
             let crate::Kind::Choice(names) = s.kind else {
                 panic!("{} is no choice", s.key)

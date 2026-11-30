@@ -32,6 +32,9 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+
+#[cfg(windows)]
+pub use victory_gpu::thread_doing;
 /// `victory upscaler-check`: AMD's FidelityFX libraries tried without the title.
 #[cfg(windows)]
 pub use victory_gpu::fsrcheck;

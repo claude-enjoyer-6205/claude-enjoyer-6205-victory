@@ -11,6 +11,28 @@ to that hardware unless said.
   AMD's library for FSR 3.1 instead of FSR 4: about 1 ms of the card's time less a frame,
   a little softer. `fsr4` stays the default.
 
+## v4
+
+- **Characters' faces and arms no longer come out as a pale mask or blocks of colour.**
+  Seen in cutscenes and on people in the street: a face pale grey like stone, or covered
+  in blocks of every colour; forearms in coloured patches; and, far more often and
+  unnoticed, characters simply without their tattoos, make-up and marks. The title bakes
+  each character's decorations on the card and copies the result into a small texture of
+  its own, then draws the character with it in the same frame. Our lists are recorded side
+  by side, and the list that drew the character often recorded an upload of that texture
+  from title memory before the copy was recorded; submitted behind the copy's list, the
+  upload ran over what the bake had just put there. Title memory never holds those texels:
+  zeros there removed the decorations, another texture's bytes there made the mask or the
+  blocks. In one run of the fixed scene 13 of 21 such textures were overwritten this way.
+  Now the upload of a texture object of the title's own is left to the prelude of its
+  list's submission, where the order is known, and is not made once a copy into the texture
+  has been recorded. `VICTORY_OWN_UPLOADS_LATE=0` turns this off.
+  A warning stays for an upload that still runs behind such a copy ("it runs over what
+  the copy put there"): none in the runs with the fix, 5 in a run with it off.
+  Not what caused it, as first thought: a bake reading its sources too early (the
+  warning for that, `VICTORY_BAKE_LOG`, never fired for a slot that kept its view), or a
+  source placed nowhere (`VICTORY_BAKE_NO_MEMORY`, kept: it happens, twice in one run).
+
 ## v2
 
 ### Lighting and sky

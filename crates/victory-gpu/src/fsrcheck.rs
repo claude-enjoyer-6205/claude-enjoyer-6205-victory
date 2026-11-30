@@ -55,7 +55,8 @@ fn render_size(output: (u32, u32)) -> Size {
 /// that was asked for worked.
 ///
 /// With `present`, the frame-generation settings are set for this process
-/// first (`VICTORY_UPSCALER=fsr4`, `VICTORY_FRAME_GENERATION=2x`,
+/// first (`VICTORY_UPSCALER=fsr4`, `VICTORY_FRAME_GENERATION=2x`, or the
+/// environment's `3x` or `4x` without AMD's swap chain,
 /// `VICTORY_FRAME_GEN_MODE`), so call it before anything else of the
 /// runtime's runs; the user's other frame-generation settings (from the
 /// environment) are kept.
@@ -64,7 +65,11 @@ pub fn check(options: Options, say: &mut dyn FnMut(String)) -> bool {
     let device = options.device || present;
     if present {
         let mode = if options.swap_chain { "swapchain" } else { "direct" };
-        for (name, value) in [("VICTORY_UPSCALER", "fsr4"), ("VICTORY_FRAME_GENERATION", "2x"), ("VICTORY_FRAME_GEN_MODE", mode)] {
+        // (`3x` or `4x` from the environment is kept for the check of
+        // frame generation dispatched by us: frames of ours between.)
+        let asked = std::env::var("VICTORY_FRAME_GENERATION").ok().filter(|v| !options.swap_chain && matches!(v.as_str(), "3x" | "4x"));
+        let asked = asked.as_deref().unwrap_or("2x");
+        for (name, value) in [("VICTORY_UPSCALER", "fsr4"), ("VICTORY_FRAME_GENERATION", asked), ("VICTORY_FRAME_GEN_MODE", mode)] {
             // SAFETY: no other thread of ours reads the environment yet:
             // the check runs first, before the host device and its threads.
             unsafe { std::env::set_var(name, value) };

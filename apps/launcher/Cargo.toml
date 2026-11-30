@@ -1,7 +1,9 @@
 [package]
 name = "launcher"
 description = "Victory Launcher by Claude Enjoyer: detects the machine, picks settings, builds and starts the runtime."
-version = "3.1.0"
+# The launcher's own version: compared with the public release tags (v4.0 is
+# 4.0.0) by the updater. Bump it with each release.
+version = "4.0.0"
 edition.workspace = true
 # eframe 0.37 needs 1.95; the tree builds with 1.98.1 (rust-toolchain.toml).
 rust-version = "1.95"
@@ -23,12 +25,25 @@ toml.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "wayland", "x11", "clipboard"] }
 # Controllers (Steam Deck mode). MIT/Apache-2.0.
 gilrs = "0.11"
+# The updater (src/update.rs): HTTPS through rustls with ring and the Mozilla
+# root certificates (no OpenSSL, builds with cargo-xwin), the release list as
+# JSON, SHA-256 of the downloads, and the release archives (tar.gz on Linux,
+# zip on Windows). ureq, rustls, serde_json, sha2, flate2, tar, zip, semver:
+# MIT/Apache-2.0; ring: Apache-2.0 AND ISC; webpki-roots: CDLA-Permissive-2.0.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+serde_json = "1"
+sha2 = "0.10"
+semver = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

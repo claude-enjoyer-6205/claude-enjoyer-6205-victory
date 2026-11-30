@@ -3,11 +3,22 @@
 Ported from lobomfz/VIctory-xmem (`patches/mesa.patch`,
 `crates/victory-gpu/src/um.rs` and its hooks). In the runtime it is off
 unless asked for (`VICTORY_UNIFIED` unset or `0`); `1` or `auto` turn it on
-where the driver allows it (see [Auto](#auto)). **The launcher asks for
-it by itself** once the patched driver below is built: `tools/linux/play.sh`
-then exports `VK_DRIVER_FILES`, `VICTORY_UNIFIED=1` and `VICTORY_UMA=0`
-([linux-proton.md](linux-proton.md)). So the short version is: run
-`tools/linux/build-radv-unified.sh` once, then play.
+where the driver allows it (see [Auto](#auto)). **On an AMD APU the
+launcher asks for it by itself** once the patched driver below is built:
+`tools/linux/play.sh` then exports `VK_DRIVER_FILES`, `VICTORY_UNIFIED=1`
+and `VICTORY_UMA=0` ([linux-proton.md](linux-proton.md)). So the short
+version is: run `tools/linux/build-radv-unified.sh` once, then play.
+
+**It is optional, and for APUs only** (v4.0). Without the patched driver
+the launcher and the runtime fall back to copying title memory, which is
+what every stock Mesa does and what was tested with one
+(`unified_memory = auto`, the default: 46 ms a frame at the test scene
+against 40 ms with the patched driver, on the same APU). On a discrete
+card the launcher never takes this path, whatever the setting or the
+environment says, even with the patched driver installed: the port's
+measurements are from an APU, where the card's memory is the processor's.
+The launcher's Detected list and the script's first line say which way was
+taken.
 
 Measured (one AMD Strix Halo APU, GE-Proton, the fixed test scene, two runs
 each, median frame time): 40.9 / 40.6 ms with `VICTORY_UNIFIED=1
@@ -129,7 +140,9 @@ title graphics memory lives, and the risks below (GTT budget, Wine unaware
 of the driver's mappings) have been seen on one machine and one scene only.
 The runtime's default stays `0`. Since v2.0 the launcher sets
 `VICTORY_UNIFIED=1` (with `VICTORY_UMA=0`) when the patched ICD is built
-where the build script puts it: building that driver is the opt-in.
+where the build script puts it: building that driver is the opt-in. Since
+v4.0 it does so only on an AMD APU (`unified_memory = auto` or `on`); on
+any other card it exports `VICTORY_UNIFIED=0` and `VICTORY_UMA=0`.
 
 ## What it does
 

@@ -451,6 +451,72 @@ fn card_memory(memory: &MemoryProperties) -> Option<u32> {
     Some(kind as u32)
 }
 
+/// Whether the card the host runs on is a discrete one, by the Vulkan
+/// driver's own word (the test [`probe`] makes): the first card the loader
+/// lists (the one vkd3d-proton takes) is `VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`.
+/// `false` where it cannot be asked (no Vulkan loader: Windows without one).
+/// For the page pool's unified memory (`crate::inplace::uma::level`), which
+/// must never turn itself on there: a discrete card's memory is not the
+/// processor's, and every page imported is copied over the bus (seen on a
+/// Radeon AI PRO R9700 with the shim loaded: 460 ms a frame).
+pub(crate) fn discrete_card() -> bool {
+    static DISCRETE_CARD: OnceLock<bool> = OnceLock::new();
+    *DISCRETE_CARD.get_or_init(|| first_card_kind() == Some(DISCRETE))
+}
+
+/// The kind of the first real card the Vulkan loader lists.
+fn first_card_kind() -> Option<u32> {
+    let library = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
+    if library.is_null() {
+        return None;
+    }
+    let create_instance: CreateInstance = symbol(library, c"vkCreateInstance")?;
+    let enumerate: EnumerateDevices = symbol(library, c"vkEnumeratePhysicalDevices")?;
+    let properties: GetProperties = symbol(library, c"vkGetPhysicalDeviceProperties")?;
+    let destroy_instance: DestroyInstance = symbol(library, c"vkDestroyInstance")?;
+    let application = ApplicationInfo {
+        kind: APPLICATION_INFO,
+        next: std::ptr::null(),
+        name: c"victory".as_ptr().cast(),
+        version: 0,
+        engine: c"victory".as_ptr().cast(),
+        engine_version: 0,
+        api: API_1_4,
+    };
+    let instance_info = InstanceCreateInfo {
+        kind: INSTANCE_CREATE_INFO,
+        next: std::ptr::null(),
+        flags: 0,
+        application: &application,
+        layers: 0,
+        layer_names: std::ptr::null(),
+        extensions: 0,
+        extension_names: std::ptr::null(),
+    };
+    let mut instance = 0usize;
+    // SAFETY: plain Vulkan calls with structures of ours; the instance is
+    // ours alone and destroyed before we return.
+    unsafe {
+        if create_instance(&instance_info, std::ptr::null(), &mut instance) != 0 {
+            return None;
+        }
+        let mut count = 8u32;
+        let mut devices = [0usize; 8];
+        enumerate(instance, &mut count, devices.as_mut_ptr());
+        let mut kind = None;
+        for &physical in &devices[..(count as usize).min(devices.len())] {
+            let mut p: DeviceProperties = std::mem::zeroed();
+            properties(physical, &mut p);
+            if p.kind == DISCRETE || p.kind == INTEGRATED {
+                kind = Some(p.kind);
+                break;
+            }
+        }
+        destroy_instance(instance, std::ptr::null());
+        kind
+    }
+}
+
 /// What `VICTORY_UNIFIED` asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Asked {

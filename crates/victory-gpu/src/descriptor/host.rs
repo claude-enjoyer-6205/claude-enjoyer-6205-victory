@@ -3326,6 +3326,24 @@ impl HostHeap {
         }
     }
 
+    /// For a bake's source whose view (record key `key`) has no memory to
+    /// make a texture of (`crate::draw`, `VICTORY_BAKE_NO_MEMORY`): if host
+    /// slot `index` shows a texture made from another view (the one it held
+    /// before, kept until the new one is uploaded: [`keep_shown`], which
+    /// never happens for such a view), the slot is made null, and what it
+    /// was made from is returned.
+    pub(crate) fn unmake_shown_before(&self, index: u32, key: u64, unmake: bool) -> Option<u64> {
+        if index >= self.count {
+            return None;
+        }
+        let _made = self.made.lock(index);
+        let shown = self.made.get(index).filter(|&shown| shown != 0 && shown != key)?;
+        if unmake {
+            self.unmake(index);
+        }
+        Some(shown)
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {

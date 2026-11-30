@@ -11,6 +11,7 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     victory_gpu::TITLE_IMAGE.store(base, Ordering::Release);
+    victory_gpu::title_image_mapped();
     crate::image_watch::start(base);
 }
 

@@ -82,6 +82,11 @@ pub(crate) struct Staging {
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// The title texture it is of.
+    of: usize,
+    /// A list left its upload to the prelude of its submission
+    /// ([`own_uploads_late`]): uploaded there whatever the check finds.
+    late: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -847,6 +852,44 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
+/// Title textures a host copy wrote in a list that has been submitted
+/// ([`copied_submitted`]).
+static COPIED_SUBMITTED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// At the submission of a list that copies into title texture `resource`
+/// (`crate::list`): from here on an upload of it from title memory in a
+/// list submitted later runs behind that copy on the card.
+pub(crate) fn copied_submitted(resource: usize) {
+    COPIED_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(resource);
+}
+
+/// Whether a list that copies into `resource` has been submitted
+/// ([`copied_submitted`]).
+pub(crate) fn copy_went_first(resource: usize) -> bool {
+    COPIED_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+}
+
+/// At the submission of a list that recorded an upload of `resource` from
+/// title memory at a place of its own: said (the first 64) if a list that
+/// copies into the texture was submitted before. The upload was recorded
+/// before that copy was ([`upload_from`] records none after), and runs
+/// behind it: title memory, which the copy never reached, over what the
+/// copy put there.
+pub(crate) fn upload_submitted(resource: usize) {
+    if !copy_went_first(resource) {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(
+            frame = crate::frame::current(),
+            texture = format_args!("{resource:#x}"),
+            kind = ?crate::resource::texture_kind(resource as This),
+            "a list submitted behind a copy into a title texture holds an upload of that texture from title memory, recorded before the copy: it runs over what the copy put there"
+        );
+    }
+}
+
 /// Whether the host GPU wrote `resource` by a copy or resolve
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
@@ -866,6 +909,9 @@ pub(crate) fn forget(resource: usize) {
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
+        set.remove(&resource);
+    }
+    if let Some(set) = COPIED_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(&resource);
     }
     // Its memory may be given to other textures now (run 177: most of the
@@ -889,13 +935,58 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// its host copy, and the detiling that refreshes the staging buffer at
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
+///
+/// For the textures of a copy or resolve (`crate::list`): the upload is
+/// recorded at this place of the list, ahead of the copy, also where it
+/// would be left to the list's prelude ([`own_uploads_late`]).
 pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource) {
+    let before = IN_PLACE_OF_LIST.replace(true);
     upload_from(list, resource, 0);
+    IN_PLACE_OF_LIST.set(before);
 }
+
+/// Whether the upload from title memory of a texture object of the
+/// title's own (not one made for a view it placed in memory,
+/// `crate::resource::texture_at`) that a draw samples is left to the
+/// prelude of the list's submission, and left out there if a copy into the
+/// texture has been recorded by then (`VICTORY_OWN_UPLOADS_LATE`, on;
+/// `0`: recorded in the list where the draw is, as before).
+///
+/// The title bakes a character's decorations (tattoos, make-up, marks) and
+/// copies the result on the card into a small block-compressed texture of
+/// its own, a new one each time, and draws the character with it in the
+/// same frame. Title memory never holds those texels. The lists are
+/// recorded side by side: where the draw's list was recorded before the
+/// copy's, it took the texture for one the title fills and recorded its
+/// upload from title memory ([`upload_from`] leaves it out only once a copy
+/// is recorded), and submitted behind the copy's list that upload ran over
+/// what the bake had just put there, for as long as the character lived.
+/// Zeros in that memory left the character without decorations; another
+/// texture's bytes there drew blocks of every colour or a pale mask over
+/// face and arms (2026-11-29/30; in one run of the fixed scene 13 of the 21
+/// copies into such textures were followed by such an upload, found by the
+/// order of the lists' submissions, [`upload_submitted`]).
+///
+/// The prelude is recorded when the list is submitted, in the order of the
+/// submissions: every list submitted before has recorded all it holds, so a
+/// copy that runs ahead of this list is known ([`host_wrote`]), and the
+/// upload is not made. A copy recorded by then in a list that is submitted
+/// later runs behind this list and writes what it writes either way.
+fn own_uploads_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OWN_UPLOADS_LATE").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: uploads left to a prelude ([`own_uploads_late`]), and
+/// those of them left out because a copy into the texture was recorded.
+static OWN_LATE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 thread_local! {
     /// The thread records uploads for a draw that bakes from them.
     pub(crate) static BAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The thread records an upload that must stand at its place in the
+    /// list ([`upload`]).
+    static IN_PLACE_OF_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The thread records the upload of a texture picked by index, of which
     /// that many bytes were found mapped just now (`u64::MAX`: not asked).
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -992,6 +1083,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
+    // A texture object of the title's own: see [`own_uploads_late`].
+    let own = !crate::resource::made_for_a_view(resource);
     let Some(mut staging) = staging(resource, &copy, first, true) else {
         return;
     };
@@ -1082,6 +1175,26 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         }
         list.defer_texture(staging);
         return;
+    }
+    if own
+        && !baking
+        && !IN_PLACE_OF_LIST.get()
+        && own_uploads_late()
+        && prelude_upload_on()
+        && !staging.on_demand
+        && copy.tiled.is_none()
+        && staging.buffer.is_some()
+    {
+        staging.late.store(true, Relaxed);
+        OWN_LATE[0].fetch_add(1, Relaxed);
+        list.sampled_unrecorded(staging.clone(), copy.clone());
+        list.defer_texture(staging);
+        return;
+    }
+    if own {
+        // (Recorded here: said if it then runs behind a copy all the same.)
+        let at = resource as usize;
+        list.defer_host(move || upload_submitted(at));
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
@@ -1179,8 +1292,27 @@ impl Staging {
     /// uploads it, and later lists of the submission need not.
     pub(crate) fn claim_behind(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        if !self.dirty.swap(false, Relaxed) {
+        let late = self.late.swap(false, Relaxed);
+        // A copy into the texture is recorded: it keeps what the host put
+        // there ([`own_uploads_late`]; as [`upload_from`] for a list
+        // recorded after the copy).
+        if own_uploads_late() && host_wrote(self.of) {
+            if late {
+                let n = OWN_LATE[1].fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        "uploads from title memory of the title's own textures left to their lists' preludes (VICTORY_OWN_UPLOADS_LATE=0: recorded in the lists), since the start: {}; {n} of them left out, a copy into the texture having been recorded by then (they ran over what a bake had copied there)",
+                        OWN_LATE[0].load(Relaxed)
+                    );
+                }
+            }
             return false;
+        }
+        if !self.dirty.swap(false, Relaxed) && !late {
+            return false;
+        }
+        if late {
+            self.uploaded.store(true, Relaxed);
         }
         self.note_held();
         #[cfg(feature = "diagnostics")]
@@ -2603,6 +2735,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, unti
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(staged, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
+        of: resource as usize,
+        late: std::sync::atomic::AtomicBool::new(false),
         buffer,
         untile_bytes: total.saturating_add(256),
         events_seen: std::sync::atomic::AtomicU64::new(0),

@@ -300,14 +300,14 @@ const EASU: u32 = 1;
 const RCAS: u32 = 2;
 
 /// Sets of views kept for passes still in the air.
-const SLOTS: u32 = 256;
+pub(crate) const SLOTS: u32 = 256;
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    views: ID3D12DescriptorHeap,
-    step: u32,
-    next: AtomicU32,
+pub(crate) struct Pass {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
+    pub(crate) views: ID3D12DescriptorHeap,
+    pub(crate) step: u32,
+    pub(crate) next: AtomicU32,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -319,7 +319,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
 }
 
 /// A compute pass from `source`, with `views` views a recording.
-fn make_from(device: &ID3D12Device, source: &str, per_slot: u32) -> windows::core::Result<Pass> {
+pub(crate) fn make_from(device: &ID3D12Device, source: &str, per_slot: u32) -> windows::core::Result<Pass> {
     let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: the root signature is inside the shader; plain creations.
@@ -358,7 +358,7 @@ fn packed_pass(device: &ID3D12Device) -> Option<&'static Pass> {
 
 /// The format to read or write a colour texture's pixels in; `None` for
 /// what is no colour of a frame.
-fn colour_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn colour_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format {
         DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -372,7 +372,7 @@ fn colour_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 /// Whether a filter of ours can write a texture of `format` (the formats
 /// the card writes from a compute program; never an sRGB or BGRA one).
-fn writable(format: DXGI_FORMAT) -> bool {
+pub(crate) fn writable(format: DXGI_FORMAT) -> bool {
     matches!(
         format,
         DXGI_FORMAT_R32G32B32A32_TYPELESS

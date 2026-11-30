@@ -37,6 +37,9 @@ static SECTION: AtomicUsize = AtomicUsize::new(NO_SECTION);
 const NO_SECTION: usize = usize::MAX;
 /// The section picked on the list of them.
 static TOP: AtomicUsize = AtomicUsize::new(0);
+/// The folder open on the list of sections (its first section), or
+/// [`NO_SECTION`].
+static FOLDER: AtomicUsize = AtomicUsize::new(NO_SECTION);
 
 /// The menu's sections, in the order the settings come: each a name and the
 /// range of [`SETTINGS`] it holds (the settings of a section stand
@@ -51,6 +54,26 @@ fn sections() -> Vec<(&'static str, std::ops::Range<usize>)> {
         }
     }
     out
+}
+
+/// The folder a section is kept in on the list of sections (the part of its
+/// name before `" > "`), and its name there.
+fn folder_of(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(" > ") {
+        Some((folder, rest)) => (Some(folder), rest),
+        None => (None, name),
+    }
+}
+
+/// The sections a list shows, by number: with no folder open, every section
+/// that is in none and the first section of each folder (which stands for
+/// the folder); with one open (`folder`: its first section), its sections.
+fn rows(sections: &[(&'static str, std::ops::Range<usize>)], folder: Option<usize>) -> Vec<usize> {
+    let of = |i: usize| folder_of(sections[i].0).0;
+    match folder.filter(|&f| f < sections.len()).and_then(of) {
+        Some(open) => (0..sections.len()).filter(|&i| of(i) == Some(open)).collect(),
+        None => (0..sections.len()).filter(|&i| of(i).is_none_or(|f| (0..i).all(|k| of(k) != Some(f)))).collect(),
+    }
 }
 
 /// The section of setting `i`.
@@ -119,6 +142,45 @@ fn restarts(was_open: bool, open: bool, auto: bool, pending: &[&str]) -> bool {
     was_open && !open && auto && !pending.is_empty()
 }
 
+/// Closing the menu with restart settings changed and `auto_restart` off:
+/// the settings it asks to restart for. The menu shows only the question
+/// until it is answered (Enter: restart now; Esc or F9: later).
+static ASKING: Mutex<Option<Vec<&'static str>>> = Mutex::new(None);
+
+/// The settings last answered "later" for: not asked again until another
+/// one waits too (or one no longer does).
+static LATER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Whether the menu is asking to restart.
+pub fn asking() -> bool {
+    ASKING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Whether a key that took the menu from `was_open` to `open` asks to
+/// restart instead of closing: `auto_restart` is off, the runtime can
+/// restart (`can`), settings wait for a restart and they are not the ones
+/// already answered `later` for.
+fn asks(was_open: bool, open: bool, auto: bool, can: bool, pending: &[&str], later: &[&str]) -> bool {
+    was_open && !open && !auto && can && !pending.is_empty() && pending != later
+}
+
+/// The menu asking to restart: what waits, and the keys.
+fn ask_lines(names: &[&str]) -> Vec<Line> {
+    let mut lines = vec![Line::of(1, "SETTINGS", FRAME), Line::of(1, "", INK), Line::of(1, "These apply the next time the game starts:", WARN)];
+    let mut names = wrap(&names.join(", "), COLUMNS - 4);
+    if names.len() > 4 {
+        names.truncate(4);
+        names[3] = format!("{}...", names[3].chars().take(COLUMNS - 8).collect::<String>());
+    }
+    lines.extend(names.into_iter().map(|text| Line::of(3, text, VALUE)));
+    lines.push(Line::of(1, "", INK));
+    lines.push(Line::of(1, "Restart now to apply them?", INK));
+    lines.push(Line::of(1, "Enter / A: restart now   Esc / F9 / B: later", GOOD));
+    lines.push(Line::of(1, "Unsaved progress since the last autosave is lost.", FAINT));
+    lines.push(Line::of(1, "(Auto restart, in Start, restarts without asking.)", FAINT));
+    lines
+}
+
 /// The menu while the game restarts: what it applies and what is lost.
 fn restart_lines(names: &[&str]) -> Vec<Line> {
     let mut lines = vec![Line::of(1, "SETTINGS", FRAME), Line::of(1, "", INK), Line::of(1, "Restarting to apply:", WARN)];
@@ -137,6 +199,8 @@ fn restart_lines(names: &[&str]) -> Vec<Line> {
 /// sections), the section picked on that list, and the setting picked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Place {
+    /// The folder open (its first section): the list shows its sections.
+    folder: Option<usize>,
     section: Option<usize>,
     top: usize,
     picked: usize,
@@ -166,17 +230,32 @@ fn act(key: Key, open: bool, at: Place, shown: &[(String, bool, bool)]) -> Optio
     let sections = sections();
     let count = sections.len();
     let picked = at.picked.min(shown.len() - 1);
-    let mut out = Outcome { open: true, at: Place { section: at.section.map(|n| n.min(count - 1)), top: at.top.min(count - 1), picked }, change: None };
+    let mut out = Outcome {
+        open: true,
+        at: Place { folder: at.folder.filter(|&f| f < count), section: at.section.map(|n| n.min(count - 1)), top: at.top.min(count - 1), picked },
+        change: None,
+    };
     if key == Key::Toggle {
         out.open = !open;
         return Some(out);
     }
     let Some(section) = out.at.section else {
-        let top = out.at.top;
+        // The list: the sections of the open folder, or those in none
+        // and the folders.
+        let rows = rows(&sections, out.at.folder);
+        let (count, at_row) = (rows.len(), rows.iter().position(|&r| r == out.at.top).unwrap_or(0));
+        let top = rows[at_row];
+        out.at.top = top;
         match key {
-            Key::Back => out.open = false,
-            Key::Up => out.at.top = (top + count - 1) % count,
-            Key::Down => out.at.top = (top + 1) % count,
+            Key::Back => match out.at.folder.take() {
+                Some(folder) => out.at.top = folder,
+                None => out.open = false,
+            },
+            Key::Up => out.at.top = rows[(at_row + count - 1) % count],
+            Key::Down => out.at.top = rows[(at_row + 1) % count],
+            Key::Right | Key::Accept if out.at.folder.is_none() && folder_of(sections[top].0).0.is_some() => {
+                out.at.folder = Some(top);
+            }
             Key::Right | Key::Accept => {
                 out.at.section = Some(top);
                 let range = &sections[top].1;
@@ -199,6 +278,8 @@ fn act(key: Key, open: bool, at: Place, shown: &[(String, bool, bool)]) -> Optio
         Key::Back => {
             out.at.section = None;
             out.at.top = section;
+            // (Back to the list the section is on: its folder's.)
+            out.at.folder = folder_of(sections[section].0).0.and_then(|f| (0..count).find(|&i| folder_of(sections[i].0).0 == Some(f)));
         }
         Key::Up => out.at.picked = range.start + (from + len - 1) % len,
         Key::Down => out.at.picked = range.start + (from + 1) % len,
@@ -213,7 +294,9 @@ fn act(key: Key, open: bool, at: Place, shown: &[(String, bool, bool)]) -> Optio
 /// Where the menu stands now.
 fn place() -> Place {
     let section = SECTION.load(Ordering::Acquire);
+    let folder = FOLDER.load(Ordering::Acquire);
     Place {
+        folder: (folder != NO_SECTION).then_some(folder),
         section: (section != NO_SECTION).then_some(section),
         top: TOP.load(Ordering::Acquire),
         picked: PICKED.load(Ordering::Acquire),
@@ -225,6 +308,25 @@ pub fn key(key: Key) -> bool {
     if restarting() {
         return true;
     }
+    let question = ASKING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(pending) = question {
+        match key {
+            Key::Accept => {
+                *ASKING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                restart(pending);
+            }
+            Key::Back | Key::Toggle => {
+                *ASKING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                tracing::info!(?pending, "settings menu closed: restart later");
+                *LATER.lock().unwrap_or_else(|e| e.into_inner()) = pending;
+                OPEN.store(false, Ordering::Release);
+                tracing::info!("settings menu closed");
+            }
+            _ => {}
+        }
+        touch();
+        return true;
+    }
     let was_open = is_open();
     let Some(out) = act(key, was_open, place(), &crate::snapshot()) else {
         return false;
@@ -232,11 +334,23 @@ pub fn key(key: Key) -> bool {
     PICKED.store(out.at.picked, Ordering::Release);
     SECTION.store(out.at.section.unwrap_or(NO_SECTION), Ordering::Release);
     TOP.store(out.at.top, Ordering::Release);
+    FOLDER.store(out.at.folder.unwrap_or(NO_SECTION), Ordering::Release);
     if out.open != was_open {
         let pending = crate::pending_restart();
-        if restarts(was_open, out.open, crate::auto_restart(), &pending) {
+        let auto = crate::auto_restart();
+        if restarts(was_open, out.open, auto, &pending) {
             restart(pending);
             return true;
+        }
+        let later = LATER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if asks(was_open, out.open, auto, RESTART.get().is_some(), &pending, &later) {
+            tracing::info!(?pending, "settings menu: asks to restart to apply them");
+            *ASKING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+            touch();
+            return true;
+        }
+        if was_open && !out.open && !pending.is_empty() {
+            tracing::info!(?pending, "settings menu closed: these apply the next time the game starts");
         }
     }
     if OPEN.swap(out.open, Ordering::AcqRel) != out.open {
@@ -278,11 +392,18 @@ pub fn caption() -> Option<String> {
     if let Some(names) = RESTARTING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return Some(format!("SETTINGS > Restarting to apply: {}", names.join(", ")));
     }
+    if let Some(names) = ASKING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Some(format!("SETTINGS > Restart now to apply {}? Enter: yes, Esc: later", names.join(", ")));
+    }
     let shown = crate::snapshot();
     let at = place();
     if at.section.is_none() {
         let sections = sections();
         let (name, _) = sections.get(at.top.min(sections.len().checked_sub(1)?))?;
+        let name = match (at.folder, folder_of(name)) {
+            (None, (Some(folder), _)) => folder,
+            _ => name,
+        };
         return Some(format!("SETTINGS > {name} (Enter to open)"));
     }
     let picked = at.picked.min(shown.len().checked_sub(1)?);
@@ -383,6 +504,18 @@ fn setting_line(s: &Setting, shown: &(String, bool, bool), picked: bool) -> Line
     Line { paper: if picked { PICKED_PAPER } else { PAPER }, pieces }
 }
 
+/// The labels of the settings a preset covers that were changed and wait
+/// for a restart, as `shown`.
+fn preset_waiting(shown: &[(String, bool, bool)]) -> Vec<&'static str> {
+    let covered = |key: &str| crate::PRESETS.iter().any(|(_, values)| values.iter().any(|(k, _)| *k == key));
+    SETTINGS
+        .iter()
+        .zip(shown)
+        .filter(|(s, (_, _, pending))| *pending && covered(s.key))
+        .map(|(s, _)| s.label)
+        .collect()
+}
+
 /// Of a list of `len` lines with line `picked_at` picked: the first line
 /// shown, and whether the list goes on below the last one shown.
 fn window(len: usize, picked_at: usize) -> (usize, bool) {
@@ -395,27 +528,46 @@ fn lines(shown: &[(String, bool, bool)], at: Place) -> Vec<Line> {
     let sections = sections();
     let picked = at.picked.min(shown.len().saturating_sub(1));
     let title = match at.section {
-        Some(section) => format!("SETTINGS > {}", sections[section].0.to_uppercase()),
-        None => "SETTINGS".to_owned(),
+        Some(section) => format!("SETTINGS > {}", folder_of(sections[section].0).1.to_uppercase()),
+        None => match at.folder.and_then(|f| sections.get(f)).and_then(|(name, _)| folder_of(name).0) {
+            Some(folder) => format!("SETTINGS > {}", folder.to_uppercase()),
+            None => "SETTINGS".to_owned(),
+        },
     };
     let mut lines = vec![Line { paper: PAPER, pieces: vec![(1, title, FRAME), (COLUMNS - 22, "saved to settings.cfg".to_owned(), FAINT)] }];
     let mut list = Vec::new();
     let picked_at;
     match at.section {
         None => {
-            for (i, (name, range)) in sections.iter().enumerate() {
-                let mut pieces = vec![(3, (*name).to_owned(), INK)];
-                if i == at.top {
+            let rows = rows(&sections, at.folder);
+            let top = if rows.contains(&at.top) { at.top } else { rows[0] };
+            for &i in &rows {
+                let (name, range) = &sections[i];
+                // A folder's line (with none open) stands for all its sections.
+                let (folder, short) = folder_of(name);
+                let held: Vec<usize> = match (at.folder, folder) {
+                    (None, Some(f)) => (0..sections.len()).filter(|&k| folder_of(sections[k].0).0 == Some(f)).collect(),
+                    _ => vec![i],
+                };
+                let is_folder = at.folder.is_none() && folder.is_some();
+                let mut pieces = vec![(3, if is_folder { folder.unwrap_or(name).to_owned() } else { short.to_owned() }, INK)];
+                if i == top {
                     pieces.push((1, ">".to_owned(), VALUE));
                 }
-                let changed = range.clone().filter(|&k| shown.get(k).is_some_and(|v| v.2)).count();
-                pieces.push((VALUE_AT, format!("{} setting{}", range.len(), if range.len() == 1 { "" } else { "s" }), if i == at.top { VALUE } else { FAINT }));
+                let settings = || held.iter().flat_map(|&k| sections[k].1.clone());
+                let changed = settings().filter(|&k| shown.get(k).is_some_and(|v| v.2)).count();
+                let count = if is_folder {
+                    format!("{} groups", held.len())
+                } else {
+                    format!("{} setting{}", range.len(), if range.len() == 1 { "" } else { "s" })
+                };
+                pieces.push((VALUE_AT, count, if i == top { VALUE } else { FAINT }));
                 if changed > 0 {
                     pieces.push((NOTE_AT, "* restart".to_owned(), WARN));
                 }
-                list.push(Line { paper: if i == at.top { PICKED_PAPER } else { PAPER }, pieces });
+                list.push(Line { paper: if i == top { PICKED_PAPER } else { PAPER }, pieces });
             }
-            picked_at = at.top;
+            picked_at = rows.iter().position(|&r| r == top).unwrap_or(0);
         }
         Some(section) => {
             let range = sections[section].1.clone();
@@ -440,8 +592,12 @@ fn lines(shown: &[(String, bool, bool)], at: Place) -> Vec<Line> {
     lines.push(Line::of(1, "", INK));
     match at.section {
         None => {
-            let (_, range) = &sections[at.top.min(sections.len() - 1)];
-            let names: Vec<&str> = range.clone().map(|i| SETTINGS[i].label).collect();
+            let (name, range) = &sections[at.top.min(sections.len() - 1)];
+            // A folder: its sections' names; a section: its settings'.
+            let names: Vec<&str> = match (at.folder, folder_of(name).0) {
+                (None, Some(f)) => sections.iter().filter_map(|(n, _)| Some(folder_of(n)).filter(|(of, _)| *of == Some(f)).map(|(_, short)| short)).collect(),
+                _ => range.clone().map(|i| SETTINGS[i].label).collect(),
+            };
             let mut help = wrap(&names.join(", "), COLUMNS - 2);
             if help.len() > 2 {
                 help.truncate(2);
@@ -461,7 +617,16 @@ fn lines(shown: &[(String, bool, bool)], at: Place) -> Vec<Line> {
                 } else if *pending {
                     Line::of(1, "Changed: applies the next time the game starts.", WARN)
                 } else if s.key == crate::PRESET {
-                    Line::of(1, "Sets the settings it covers; each applies as marked.", INK)
+                    let waiting = preset_waiting(shown);
+                    if waiting.is_empty() {
+                        Line::of(1, "Sets the settings it covers; each applies as marked.", INK)
+                    } else {
+                        let mut text = format!("After a restart: {}", waiting.join(", "));
+                        if text.len() > COLUMNS - 2 {
+                            text = format!("{}...", text.chars().take(COLUMNS - 5).collect::<String>());
+                        }
+                        Line::of(1, text, WARN)
+                    }
                 } else if s.live {
                     Line::of(1, "Applies at once.", GOOD)
                 } else {
@@ -553,9 +718,12 @@ pub fn picture(width: usize, height: usize) -> Option<Arc<Picture>> {
     }
     let revision = revision();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let lines = match RESTARTING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        Some(names) => restart_lines(names),
-        None => lines(&crate::snapshot(), place()),
+    let restarting = RESTARTING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let question = ASKING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let lines = match (restarting, question) {
+        (Some(names), _) => restart_lines(&names),
+        (None, Some(names)) => ask_lines(&names),
+        (None, None) => lines(&crate::snapshot(), place()),
     };
     let scale = scale_for(lines.len(), width, height)?;
     if let Some((s, picture)) = last.as_ref()
@@ -583,10 +751,10 @@ mod tests {
 
     /// Standing in the section of setting `picked`, on it.
     fn inside(picked: usize) -> Place {
-        Place { section: Some(section_of(picked)), top: section_of(picked), picked }
+        Place { folder: None, section: Some(section_of(picked)), top: section_of(picked), picked }
     }
 
-    const TOP: Place = Place { section: None, top: 0, picked: 0 };
+    const TOP: Place = Place { folder: None, section: None, top: 0, picked: 0 };
 
     #[test]
     fn sections_stand_together_and_cover_every_setting() {
@@ -596,7 +764,14 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), sections.len(), "a section's settings are not together");
         assert_eq!(sections.iter().map(|(_, r)| r.len()).sum::<usize>(), SETTINGS.len());
-        assert!(sections.len() <= LIST_ROWS, "the list of sections fits without scrolling");
+        assert!(rows(&sections, None).len() <= LIST_ROWS, "the list of sections fits without scrolling");
+        // every section is on one list: the first, or its folder's
+        let folder = section_of(at("game_terrain_quality"));
+        let inside = rows(&sections, Some(folder));
+        assert!(inside.len() > 5 && inside.iter().all(|&i| folder_of(sections[i].0).0 == Some("Game settings (advanced)")));
+        let top = rows(&sections, None);
+        assert_eq!(top.iter().filter(|&&i| folder_of(sections[i].0).0.is_some()).count(), 1, "one line for the folder");
+        assert_eq!(top.len() + inside.len() - 1, sections.len());
     }
 
     #[test]
@@ -617,7 +792,7 @@ mod tests {
     fn the_list_of_sections_opens_one_and_back_returns() {
         let shown = shown();
         let sections = sections();
-        let last = sections.len() - 1;
+        let last = *rows(&sections, None).last().unwrap();
         assert_eq!(act(Key::Up, true, TOP, &shown).unwrap().at.top, last);
         assert_eq!(act(Key::Down, true, Place { top: last, ..TOP }, &shown).unwrap().at.top, 0);
         // nothing changes on the list
@@ -632,6 +807,25 @@ mod tests {
         let back = act(Key::Back, true, opened.at, &shown).unwrap();
         assert!(back.open);
         assert_eq!((back.at.section, back.at.top), (None, lighting));
+        // a folder opens to its sections, a section of it to its settings,
+        // and back goes the same way
+        let first = rows(&sections, None).into_iter().find(|&i| folder_of(sections[i].0).0.is_some()).unwrap();
+        let folder = act(Key::Accept, true, Place { top: first, ..TOP }, &shown).unwrap();
+        assert_eq!((folder.at.folder, folder.at.section, folder.at.top), (Some(first), None, first));
+        let inside = rows(&sections, Some(first));
+        let down = act(Key::Down, true, folder.at, &shown).unwrap();
+        assert_eq!(down.at.top, inside[1]);
+        assert_eq!(act(Key::Up, true, folder.at, &shown).unwrap().at.top, *inside.last().unwrap());
+        let opened = act(Key::Accept, true, down.at, &shown).unwrap();
+        assert_eq!((opened.at.folder, opened.at.section), (Some(first), Some(inside[1])));
+        assert_eq!(opened.at.picked, sections[inside[1]].1.start);
+        let back = act(Key::Back, true, opened.at, &shown).unwrap();
+        assert_eq!((back.at.folder, back.at.section, back.at.top), (Some(first), None, inside[1]));
+        let out = act(Key::Back, true, back.at, &shown).unwrap();
+        assert_eq!((out.open, out.at.folder, out.at.top), (true, None, first));
+        // a section of a folder reached another way goes back to its folder's list
+        let direct = Place { folder: None, section: Some(inside[2]), top: 0, picked: sections[inside[2]].1.start };
+        assert_eq!(act(Key::Back, true, direct, &shown).unwrap().at.folder, Some(first));
     }
 
     #[test]
@@ -678,9 +872,17 @@ mod tests {
             let marked = fits(&lines(&shown, inside(picked)));
             assert!(marked.iter().any(|text| text == SETTINGS[picked].label));
         }
-        for (top, (name, _)) in sections().iter().enumerate() {
+        let sections = sections();
+        for top in rows(&sections, None) {
             let marked = fits(&lines(&shown, Place { top, ..TOP }));
-            assert!(marked.iter().any(|text| text == name));
+            let (folder, name) = folder_of(sections[top].0);
+            assert!(marked.iter().any(|text| text == folder.unwrap_or(name)));
+            if folder.is_some() {
+                for inside in rows(&sections, Some(top)) {
+                    let marked = fits(&lines(&shown, Place { folder: Some(top), top: inside, ..TOP }));
+                    assert!(marked.iter().any(|text| text == folder_of(sections[inside].0).1));
+                }
+            }
         }
         let lines = lines(&shown, inside(uma));
         let texts: Vec<&str> = lines.iter().flat_map(|l| l.pieces.iter().map(|p| p.1.as_str())).collect();
@@ -764,6 +966,14 @@ mod tests {
         assert!(!restarts(true, false, true, &[]), "nothing waits for a restart");
         assert!(!restarts(false, true, true, &pending), "opening the menu");
         assert!(!restarts(true, true, true, &pending), "moving in it");
+        assert!(asks(true, false, false, true, &pending, &[]), "auto_restart off: asks");
+        assert!(!asks(true, false, true, true, &pending, &[]), "auto_restart on restarts instead");
+        assert!(!asks(true, false, false, false, &pending, &[]), "nothing to restart with");
+        assert!(!asks(true, false, false, true, &[], &[]), "nothing waits");
+        assert!(!asks(true, false, false, true, &pending, &pending), "answered later for these");
+        assert!(asks(true, false, false, true, &pending, &["Render scale"]), "another one waits now");
+        assert!(!asks(false, true, false, true, &pending, &[]), "opening the menu");
+        assert!(ask_lines(&["Tree quality"; 40]).len() <= 13);
         let lines = restart_lines(&["Tree quality"; 40]);
         assert!(lines.iter().any(|l| l.pieces.iter().any(|p| p.1 == "Restarting to apply:")));
         assert!(lines.len() <= 9, "the names are cut short");

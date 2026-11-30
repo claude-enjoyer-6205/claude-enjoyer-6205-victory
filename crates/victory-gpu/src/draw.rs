@@ -291,6 +291,110 @@ fn note_bake_sources(frame: u64, n: [u64; BAKE_SOURCE_COUNTS]) {
     }
 }
 
+/// Whether every bake says its sources (one line a bake, the first 4,096),
+/// and the sources the title fills are looked at again a few frames after
+/// the bake ([`bake_watch_look`]). On by default; `VICTORY_BAKE_LOG=0`: not.
+///
+/// Diagnostics for a bake that stays wrong (2026-11-29: a character's face
+/// baked pale grey like stone in a cutscene, another's forearms in blotches
+/// of colour; not reproduced, the cause not known). What a bake reads it
+/// keeps for the run, so the line names every source and how it stood (in
+/// [`State::bring_bake_sources`]' words), and the look afterwards says
+/// whether a source's memory still changed once the bake had read it.
+fn bake_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_LOG").is_none_or(|v| v != "0"))
+}
+
+/// A source of a bake that the title fills, as the bake read it
+/// ([`bake_log`]): the frame of the bake, the slot and the view it held,
+/// the texture's memory and its fingerprint then
+/// (`crate::texture::fingerprint`), and the looks made since.
+struct BakeWatch {
+    frame: u64,
+    index: u32,
+    key: u64,
+    at: u64,
+    len: u64,
+    print: u64,
+    looks: u8,
+}
+
+/// The sources looked at again ([`bake_watch_look`]).
+static BAKE_WATCH: std::sync::Mutex<Vec<BakeWatch>> = std::sync::Mutex::new(Vec::new());
+/// How many frames after its bake a source is looked at again.
+const BAKE_WATCH_FRAMES: [u64; 4] = [2, 10, 60, 300];
+/// The most sources kept for another look.
+const BAKE_WATCH_MOST: usize = 4096;
+
+/// Once a frame ([`bake_log`]): the bakes' sources that are due another
+/// look ([`BAKE_WATCH_FRAMES`]). One whose memory no longer holds the bytes
+/// the bake read is said (the first 256) and let go: the bake kept the
+/// bytes from before, and nothing bakes again. `same_view`: the slot still
+/// holds the view the bake read (else the title gave the slot another
+/// texture since, which says nothing); `mapped`: the bytes of it mapped now
+/// (fewer than `bytes`: the title took the memory away since).
+fn bake_watch_look(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap) {
+    if !bake_log() {
+        return;
+    }
+    let now = crate::frame::current();
+    let due: Vec<BakeWatch> = {
+        let mut all = BAKE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if all.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < all.len() {
+            let wait = BAKE_WATCH_FRAMES.get(usize::from(all[i].looks)).copied().unwrap_or(0);
+            if now >= all[i].frame.saturating_add(wait) {
+                due.push(all.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        due
+    };
+    let mut back = Vec::new();
+    for mut w in due {
+        if crate::texture::fingerprint(w.at, w.len) != w.print {
+            // Only of a slot that still holds the view the bake read, with
+            // all of its memory there: the title gives most sources' slots
+            // another texture, or takes their memory away, within ten
+            // frames of the bake (all 256 lines of the first run with this
+            // look, 2026-11-30, were such), which says nothing of what the
+            // bake read.
+            let same_view = heap
+                .handle(w.index)
+                .and_then(|handle| host.prepare_bake_slot(w.index, handle))
+                .is_some_and(|(_, key)| key == w.key);
+            let mapped = if same_view { crate::texture::mapped_bytes(w.at as *const u8, w.len as usize) } else { 0 };
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if same_view && mapped >= w.len && SAID.fetch_add(1, Ordering::Relaxed) < 256 {
+                tracing::warn!(
+                    baked_at_frame = w.frame,
+                    frames_after = now.saturating_sub(w.frame),
+                    slot = w.index,
+                    address = format_args!("{:#x}", w.at),
+                    bytes = w.len,
+                    mapped,
+                    same_view,
+                    "a decoration bake's source changed after the bake: the bake read the bytes from before (VICTORY_BAKE_LOG=0: not looked for)"
+                );
+            }
+            continue;
+        }
+        w.looks += 1;
+        if usize::from(w.looks) < BAKE_WATCH_FRAMES.len() {
+            back.push(w);
+        }
+    }
+    if !back.is_empty() {
+        BAKE_WATCH.lock().unwrap_or_else(|e| e.into_inner()).append(&mut back);
+    }
+}
+
 /// Free-threaded wrapper around a reusable upload-only [`HostList`] protected
 /// by [`BAKE_UPLOAD`]. D3D12 command allocators, lists, and retained COM
 /// resources are free-threaded when externally synchronized.
@@ -3184,19 +3288,74 @@ impl State {
         // it runs, so not shown yet, but what title memory holds. Not
         // uploaded a second time.
         let uploaded: std::collections::HashSet<u32> = sync.publish.iter().map(|&(index, ..)| index).collect();
+        // (`bake_log`) Each source and how it stood, for the bake's line:
+        // slot, `p` a view placed in memory or `d` a view of a texture of
+        // the title's, size, format, first level, and what was done.
+        let log = bake_log();
+        let frame = crate::frame::current();
+        let mut said: Vec<String> = Vec::new();
+        let mut say = |index: u32, placed: bool, resource: This, first: u32, what: &str| {
+            if log {
+                let kind = match crate::resource::texture_kind(resource) {
+                    Some((w, h, f)) => format!("{w}x{h}f{f}"),
+                    None => "?".into(),
+                };
+                said.push(format!("{index}{}:{kind}+{first}:{what}", if placed { 'p' } else { 'd' }));
+            }
+        };
+        let mut watch: Vec<BakeWatch> = Vec::new();
         for index in self.bake_sources(p, heap) {
             if uploaded.contains(&index) {
                 n[1] += 1;
                 n[2] += 1;
+                say(index, false, std::ptr::null(), 0, "uploaded-by-the-pass");
                 continue;
             }
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
+            let is_placed = placed.is_some();
             let resource = match placed.as_ref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
-                _ => continue,
+                _ => {
+                    // A view of a texture placed nowhere (address 0: the
+                    // only view no texture is made for). Nothing uploads
+                    // it, so a slot that held a texture of the same kind
+                    // before goes on showing that one for good
+                    // (`VICTORY_KEEP_SHOWN` waits for the new one's
+                    // upload), and the bake would read another texture
+                    // through it. The slot is made null: the bake reads
+                    // nothing there. `VICTORY_BAKE_NO_MEMORY=0`: left as it
+                    // is, as before. (Seen 2026-11-30, twice in ten
+                    // minutes, in the run with a man's skin baked wrong;
+                    // that the two are one thing is not shown.)
+                    let address = match &view {
+                        View::Placed(false, _, desc) => u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                        _ => u64::MAX,
+                    };
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_NO_MEMORY").is_none_or(|v| v != "0"));
+                    let before = if address == 0 { host.unmake_shown_before(index, key, on) } else { None };
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if address == 0 && SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+                        tracing::warn!(
+                            frame,
+                            slot = index,
+                            showed_a_texture_from_before = before.is_some(),
+                            made_null = before.is_some() && on,
+                            "a decoration bake's source is a view of a texture placed nowhere (address 0): no texture is made for it (VICTORY_BAKE_NO_MEMORY=0: a slot that showed another texture before is left showing it)"
+                        );
+                    }
+                    let what = match (address, before.is_some(), on) {
+                        (0, true, true) => "no-memory:showed-another-texture:made-null",
+                        (0, true, false) => "no-memory:showed-another-texture",
+                        (0, false, _) => "no-memory",
+                        _ => "no-texture-for-the-view",
+                    };
+                    say(index, true, std::ptr::null(), 0, what);
+                    continue;
+                }
             };
             let mut first = 0;
             if let View::Placed(false, desc_words, desc) = &view {
@@ -3207,14 +3366,18 @@ impl State {
                     // Not there (yet): what the console reads there is no
                     // texture either.
                     n[6] += 1;
+                    say(index, is_placed, resource, first, "not-mapped");
                     continue;
                 }
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
             let Some(texture) = crate::resource::host_resource(resource) else {
-                // The host refused it (its creation failed).
+                // The host refused it (its creation failed), or the view is
+                // a null one (no texture: the title's own empty slot, which
+                // a decoration without that layer names).
                 n[8] += 1;
+                say(index, is_placed, resource, first, if resource.is_null() { "null-view" } else { "no-host-texture" });
                 continue;
             };
             if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
@@ -3222,20 +3385,39 @@ impl State {
                 // contents are the host's own; the slot only has to show it.
                 if shown {
                     n[2] += 1;
+                    say(index, is_placed, resource, first, "host-written");
                 } else {
                     n[5] += 1;
                     sync.publish.push((index, handle, key));
+                    say(index, is_placed, resource, first, "host-written-shown-now");
                 }
                 continue;
             }
+            // (`bake_log`) What its memory holds as the bake reads it, for
+            // the look afterwards. Not of a view read from another texture
+            // (`crate::resource::alias_of`): its memory is not what it shows.
+            let aliased = crate::resource::is_aliased(resource);
+            if log
+                && !aliased
+                && let Some((at, len)) = crate::texture::title_span(resource, first)
+            {
+                watch.push(BakeWatch { frame, index, key, at, len, print: crate::texture::fingerprint(at, len), looks: 0 });
+            }
             if shown && crate::texture::unchanged(resource, first) {
                 n[2] += 1;
+                say(index, is_placed, resource, first, "current");
                 continue;
             }
             // Why it is not what the bake must read: the slot shows
             // another view; the texture has no host copy yet; its host copy
             // holds other bytes than its memory now.
             n[if !shown { 3 } else if !had_copy { 4 } else { 7 }] += 1;
+            let why = match (aliased, shown, had_copy) {
+                (true, ..) => "read-from-another-texture",
+                (_, false, _) => "showed-another-view",
+                (_, _, false) => "no-host-copy",
+                _ => "other-bytes",
+            };
             let was_staged = crate::texture::is_staged(resource);
             let _ = crate::residency::take_staging_deferred();
             readable(list, ResourceType::Srv, &view);
@@ -3245,12 +3427,38 @@ impl State {
             }
             if failed {
                 n[8] += 1;
+                say(index, is_placed, resource, first, &format!("{why}:upload-failed"));
                 continue;
             }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 sync.keep.push(copy);
             }
             sync.publish.push((index, handle, key));
+            say(index, is_placed, resource, first, &format!("{why}:uploaded"));
+        }
+        if log {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4096 {
+                let target = self
+                    .targets
+                    .first()
+                    .and_then(|&t| crate::resource::texture_kind(t as This))
+                    .map_or_else(|| "?".to_string(), |(w, h, f)| format!("{w}x{h}f{f}"));
+                tracing::info!(
+                    frame,
+                    pixel = p.stages.last().map_or("", |s| s.shader.hash.as_str()),
+                    targets = self.targets.len(),
+                    target,
+                    sources = %said.join(" "),
+                    "a decoration bake's sources, each as slot, placed or direct, size, format, first level, state (VICTORY_BAKE_LOG=0: not said)"
+                );
+            }
+            if !watch.is_empty() {
+                let mut all = BAKE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+                if all.len() + watch.len() <= BAKE_WATCH_MOST {
+                    all.append(&mut watch);
+                }
+            }
         }
         Some(n)
     }
@@ -3296,6 +3504,9 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        if first {
+            bake_watch_look(heap, host);
+        }
         if is_bake {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());

@@ -90,9 +90,11 @@
 //! frame generation and present both frames ourselves ([`direct`]).
 //!
 //! `frame_generation` is a multiplier: `2x` shows a made frame between each
-//! two of the title's; `1x` runs the swap chain and the context but makes
-//! nothing (the cost of the pacing and the preparation alone); `3x` and
-//! `4x` are held to `2x`, the most AMD's swap chain does ([`MOST_SHOWN`]).
+//! two of the title's; `1x` (the switch alone) runs the swap chain and the
+//! context but makes nothing (the cost of the pacing and the preparation
+//! alone); `3x` and `4x` show two and three frames between, AMD's one and
+//! frames of ours about it ([`warp`]), always dispatched by us: AMD's swap
+//! chain shows one made frame at most ([`MOST_SHOWN`]).
 //!
 //! Settings: `frame_generation`, `frame_gen_mode`, `frame_gen_resolution`, `frame_gen_async`,
 //! `frame_gen_pacing`, `frame_gen_min_fps`, `frame_gen_debug` (`victory_settings`, all live).
@@ -138,6 +140,7 @@ use crate::host::{HostList, transition};
 use crate::object::This;
 
 mod direct;
+mod warp;
 pub(crate) use direct::{Direct, line as direct_line, totals as direct_totals, wanted as direct_wanted};
 pub(crate) mod hudless;
 
@@ -376,10 +379,11 @@ fn setting_on() -> bool {
 /// The `frame_gen_mode` setting: `direct` dispatches frame generation
 /// ourselves and presents both frames on the system's swap chain
 /// ([`direct`]); `swapchain` (the default) hands presenting to AMD's
-/// frame-generation swap chain.
+/// frame-generation swap chain. `3x` and `4x` are always dispatched by us
+/// (more frames between than AMD's swap chain shows).
 pub(crate) fn direct_mode() -> bool {
     static SET: victory_settings::Cached = victory_settings::Cached::new();
-    SET.get("VICTORY_FRAME_GEN_MODE", |v| u64::from(v.map(str::trim) == Some("direct"))) != 0
+    SET.get("VICTORY_FRAME_GEN_MODE", |v| u64::from(v.map(str::trim) == Some("direct"))) != 0 || multiplier() > MOST_SHOWN
 }
 
 /// Whether frame generation is asked for through AMD's swap chain.
@@ -397,8 +401,13 @@ pub(crate) fn direct_on() -> bool {
 /// for a made frame (`FrameType` is `Interpolated_1` and `Real`), asks the
 /// library for `numGeneratedFrames = 1` and presents `outputs[0]` alone,
 /// and FSR 3.1's provider writes `outputs[0]` alone; the API has no query
-/// for more. `3x` and `4x` are held to this.
+/// for more. `3x` and `4x` go by [`direct`] instead ([`direct_mode`]).
 const MOST_SHOWN: u32 = 2;
+
+/// The most frames shown for each the title renders with frame generation
+/// dispatched by us: its own, AMD's made frame and two of ours about it
+/// ([`warp`]).
+const MOST_SHOWN_DIRECT: u32 = 4;
 
 /// Set for a frame that is to be shown as rendered (`1x`): [`generate`]
 /// then makes nothing and tells the swap chain so, and the swap chain

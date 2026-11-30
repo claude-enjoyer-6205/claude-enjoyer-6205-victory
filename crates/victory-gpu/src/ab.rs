@@ -86,6 +86,8 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     crate::lodknob::frame();
     #[cfg(windows)]
     crate::titleknobs::frame();
+    #[cfg(windows)]
+    crate::titleseq::seq();
     let Some(asked) = asked() else {
         return;
     };

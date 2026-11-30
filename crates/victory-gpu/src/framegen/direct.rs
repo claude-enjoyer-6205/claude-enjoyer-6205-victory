@@ -53,6 +53,17 @@
 //! before anything else uses the swap chain: when frame generation goes off,
 //! before a resize, and when the swap chain is made again.
 //!
+//! **More than one frame between** (`frame_generation` `3x`, `4x`). AMD's
+//! frame generation makes the middle frame alone; the frames at the other
+//! thirds or quarters are ours ([`super::warp`]), made by the presenting
+//! thread right before each is shown, from the two pictures nearest in
+//! time of the title's frame before (the slot of the job before, kept:
+//! [`Job::before`]), AMD's frame and the title's frame now, along the
+//! frame's motion (a texture of its own in each slot, written in the
+//! frame's list after its preparation). The steady clock ticks a third or
+//! a quarter of the interval, behind the times the card has the frames
+//! ready, and a newer frame waiting cuts no tick short.
+//!
 //! **The depth and motion copies** the preparation reads (and perhaps the
 //! generation on the compute queue) are not written again while a frame
 //! that may still read them is held or its generation runs
@@ -86,9 +97,10 @@ use windows::core::Interface;
 
 use super::{
     Api, CONFIGURE, Captured, ConfigureFrameGeneration, DEPTH_AND_MOTION, DISPATCH, DISPATCH_PREPARE_V2, DispatchFrameGeneration, Generator,
-    Header, Key, MISSES, MOST_SHOWN, NO_SWAPCHAIN_CONTEXT_NOTIFY, PrepareV2, Rect, Resource, UI_STATE, WANTED, async_on, debug_flags, ffx,
+    Header, Key, MISSES, MOST_SHOWN_DIRECT, NO_SWAPCHAIN_CONTEXT_NOTIFY, PrepareV2, Rect, Resource, UI_STATE, WANTED, async_on, debug_flags, ffx,
     make_context, multiplier, take_sent, ui_format, ui_texture,
 };
+use super::warp::{self, Between, Picture};
 use crate::host::{HostList, transition};
 
 /// Host states of our textures between lists: `real` read by compute
@@ -96,9 +108,13 @@ use crate::host::{HostList, transition};
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 const WRITE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
-/// Sets of textures (`real`, `made`, `ui`), used in turn: one presented,
-/// one waiting to be, one written.
-const SLOTS: usize = 3;
+/// Sets of textures (`real`, `made`, `ui`, `flow`), used in turn: one
+/// presented, one waiting to be, one written, and the ones of the frames
+/// before the presented and the waiting ones (frames of ours between, at
+/// `3x` and `4x`, read the title's frame before: [`warp`]). The frame
+/// before the waiting one is the presented one unless a frame between
+/// them was superseded: five at most.
+const SLOTS: usize = 5;
 
 /// The most lists the compute queue's generations go in (3 at first).
 const MOST_COMPUTE_LISTS: usize = 6;
@@ -123,6 +139,24 @@ static DROPPED_NEWER: AtomicU64 = AtomicU64::new(0);
 static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 /// The title's frames presented without a made frame for `frame_gen_min_fps`.
 static PAUSED: AtomicU64 = AtomicU64::new(0);
+/// Frames of ours presented ([`warp`]; counted in [`MADE`] too), and
+/// those made from the title's two frames alone, AMD's frame not being
+/// made in time.
+static OURS: AtomicU64 = AtomicU64::new(0);
+static OURS_WITHOUT_MIDDLE: AtomicU64 = AtomicU64::new(0);
+/// Ticks AMD's frame was shown at in place of a frame of ours (no frame
+/// before: the first frame, or the library started afresh).
+static MIDDLE_FOR_OURS: AtomicU64 = AtomicU64::new(0);
+/// The gaps between presents: how many, their microseconds, the squares
+/// of those (for the spread) and the longest.
+static GAPS: AtomicU64 = AtomicU64::new(0);
+static GAP_US: AtomicU64 = AtomicU64::new(0);
+static GAP_US2: AtomicU64 = AtomicU64::new(0);
+static GAP_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// Frames of `3x` and `4x` the card was waited for, and the microseconds
+/// from their hand-over until it had them ready.
+static READY: AtomicU64 = AtomicU64::new(0);
+static READY_US: AtomicU64 = AtomicU64::new(0);
 /// The presenting thread's waits (pacing, and for async compute), and
 /// their microseconds.
 static WAITS: AtomicU64 = AtomicU64::new(0);
@@ -226,6 +260,15 @@ pub(crate) fn line(frames: f64) {
     let list_wait_us = LIST_WAIT_US.swap(0, Ordering::Relaxed);
     let queue_waits = QUEUE_WAITS.swap(0, Ordering::Relaxed);
     let queue_skipped = QUEUE_WAITS_SKIPPED.swap(0, Ordering::Relaxed);
+    let ours = OURS.swap(0, Ordering::Relaxed);
+    let ours_without = OURS_WITHOUT_MIDDLE.swap(0, Ordering::Relaxed);
+    let middle_for_ours = MIDDLE_FOR_OURS.swap(0, Ordering::Relaxed);
+    let gaps = GAPS.swap(0, Ordering::Relaxed);
+    let gap_us = GAP_US.swap(0, Ordering::Relaxed);
+    let gap_us2 = GAP_US2.swap(0, Ordering::Relaxed);
+    let gap_max_us = GAP_MAX_US.swap(0, Ordering::Relaxed);
+    let ready = READY.swap(0, Ordering::Relaxed);
+    let ready_us = READY_US.swap(0, Ordering::Relaxed);
     let dropped = late + early + newer;
     for (total, n) in TOTAL.iter().zip([real, made, dropped, timed, timed_us]) {
         total.fetch_add(n, Ordering::Relaxed);
@@ -249,6 +292,21 @@ pub(crate) fn line(frames: f64) {
          {card}; the presenting thread waited {waits} times, {:.1} ms",
         wait_us as f64 / 1e3
     );
+    if gaps > 0 {
+        let mean = gap_us as f64 / gaps as f64;
+        let spread = (gap_us2 as f64 / gaps as f64 - mean * mean).max(0.0).sqrt();
+        tracing::info!(
+            "frame generation (direct), frames shown: {:.1} a second ({} presents, {:.2} ms apart on average, spread {:.2} ms, the longest gap {:.1} ms); \
+             of the made frames {ours} were ours between AMD's and the title's ({ours_without} of them from the title's two alone, AMD's not made in time), \
+             AMD's stood in for ours {middle_for_ours} times; the card had a frame ready {:.1} ms after its hand-over on average ({ready} waited for)",
+            1e6 / mean.max(1.0),
+            gaps + 1,
+            mean / 1e3,
+            spread / 1e3,
+            gap_max_us as f64 / 1e3,
+            ready_us as f64 / 1e3 / ready.max(1) as f64
+        );
+    }
     tracing::info!(
         "frame generation (direct), who waits: the title's thread at the hand-off {handoff} times, {:.2} ms in all, \
          {handoff_slow} of them over {HANDOFF_SLOW_US} us (it never waits for the presenting thread or a present); \
@@ -374,8 +432,14 @@ fn pace_kind() -> u8 {
 /// (`VICTORY_FRAME_GEN_CUSHION`, in percent, 0 to 75): how far behind the
 /// title's frames our clock runs. A frame of the title's up to that late
 /// costs no uneven gap; each percent is that much more delay to the eye.
-/// Unset: 30 (15 with `catchup`).
-fn cushion(catchup: bool) -> f64 {
+/// Unset: 30 (15 with `catchup`), whatever `shown` (frames for each of the
+/// title's). With more than one frame between (`3x`, `4x`) it is behind
+/// the times the card has the frames ready, and 15 was tried first, the
+/// title's frame being the last of its ticks already: at 24 frames a
+/// second rendered the gaps between presents were then 3.4 ms off their
+/// 13.6 ms on average at `3x` (a gap of two ticks most seconds) and
+/// 1.2 ms off 10.3 ms at `4x`; with 30, 0.6 ms at both (45: no better).
+fn cushion(catchup: bool, shown: u32) -> f64 {
     static SET: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     let set = *SET.get_or_init(|| {
         std::env::var("VICTORY_FRAME_GEN_CUSHION")
@@ -384,6 +448,7 @@ fn cushion(catchup: bool) -> f64 {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 75.0) / 100.0)
     });
+    let _ = shown;
     set.unwrap_or(if catchup { 0.15 } else { 0.3 })
 }
 
@@ -524,12 +589,20 @@ impl Pace {
 /// is waiting (or the thread is to stop): whether the time came. Sleeps,
 /// and spins the last millisecond if `spin`.
 fn wait_until(shared: &Shared, target: i64, spin: bool) -> bool {
+    wait_for_tick(shared, target, spin, true)
+}
+
+/// As [`wait_until`]; with `newer_cuts` false a newer frame waiting does
+/// not cut the wait short (the ticks of `3x` and `4x`, whose last, the
+/// title's frame, comes about when the next frame does: that one waits
+/// its turn).
+fn wait_for_tick(shared: &Shared, target: i64, spin: bool, newer_cuts: bool) -> bool {
     let window = if spin { ticks_of_ms(1.0) } else { 0 };
     let started = qpc();
     let mut waited = false;
     let mut state = lock(&shared.state);
     let reached = loop {
-        if state.pending.is_some() || state.quit {
+        if newer_cuts && state.pending.is_some() || state.quit {
             break false;
         }
         let now = qpc();
@@ -657,13 +730,27 @@ struct Job {
     mean: i64,
     /// When the frame was handed over (performance counter).
     arrived: i64,
+    /// Frames shown for each of the title's (2 to 4).
+    shown: u32,
+    /// AMD's frame was asked for (not with `VICTORY_FRAME_GEN_OURS_ALONE`
+    /// at `3x` and `4x`).
+    middle: bool,
+    /// The slot of the title's frame before, where this slot's flow says
+    /// how the picture moved from it (frames of ours between: [`warp`]).
+    before: Option<usize>,
+    /// The picture's part of the flow texture.
+    render: (u32, u32),
+    /// The value of our queue's fence the frame's list is done at.
+    frame: u64,
 }
 
 #[derive(Default)]
 struct State {
     pending: Option<Job>,
-    /// The slot being presented.
+    /// The slot being presented, and the slot of the frame before it, if
+    /// its frames between read that.
     current: Option<usize>,
+    current_before: Option<usize>,
     /// Stop once nothing is pending.
     quit: bool,
 }
@@ -682,6 +769,9 @@ struct Slot {
     made: ID3D12Resource,
     /// The interface; in [`UI_STATE`].
     ui: ID3D12Resource,
+    /// How the picture moved to this frame ([`warp::record_flow`]); in
+    /// [`READ`].
+    flow: ID3D12Resource,
     /// Its last generation's timestamps, until read: on the compute queue
     /// or ours, the fence value they are done at, and the ticks a second.
     stamp: Option<(bool, u64, u64)>,
@@ -817,16 +907,23 @@ struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     swap: IDXGISwapChain3,
-    slots: Vec<[ID3D12Resource; 3]>,
+    /// Each slot's `real`, `made`, `ui` and `flow`.
+    slots: Vec<[ID3D12Resource; 4]>,
     size: (u32, u32),
     /// The texture the interface is laid over a frame in ([`WRITE`]).
     lay: ID3D12Resource,
+    /// The texture a frame of ours is made in ([`WRITE`]; [`warp`]).
+    ours: ID3D12Resource,
+    /// When the last frame was presented (performance counter).
+    shown_at: Option<i64>,
     lists: Vec<OwnList>,
     next: usize,
     fence: ID3D12Fence,
     value: u64,
     event: HANDLE,
     compute: Option<ID3D12Fence>,
+    /// Our queue's fence of the frames' lists ([`Job::frame`]).
+    frames: ID3D12Fence,
     vblank: Vblank,
     /// The swap chain was made to allow tearing, and the switch lets the
     /// presents ask for it (with `vsync` off).
@@ -839,15 +936,22 @@ struct Rig {
 unsafe impl Send for Rig {}
 
 impl Rig {
-    /// Presents slot `slot`'s made frame or the title's frame, with the
-    /// interface laid over it if `ui`. When it was presented (the
-    /// performance counter right before the present), if it was.
-    fn show(&mut self, slot: usize, made: bool, ui: bool) -> Option<i64> {
+    /// Presents slot `slot`'s title's frame (`what` none), AMD's made
+    /// frame or a frame of ours made here from two pictures (`frame_before`: the
+    /// slot of the title's frame before; `render`: the picture's part of
+    /// the slot's flow), with the interface laid over it if `ui`. When it
+    /// was presented (the performance counter right before the present),
+    /// if it was.
+    fn show(&mut self, slot: usize, what: Option<Between>, frame_before: Option<usize>, render: (u32, u32), ui: bool) -> Option<i64> {
         let sync = u32::from(vsync());
         let tear = sync == 0 && self.tearing;
         tell_presents(&self.swap, sync, tear);
-        let [real, made_frame, ui_texture] = &self.slots[slot];
-        let (source, state) = if made { (made_frame, WRITE) } else { (real, READ) };
+        let [real, made_frame, ui_texture, flow] = &self.slots[slot];
+        let (source, state) = match what {
+            None => (real, READ),
+            Some(Between::Middle) => (made_frame, WRITE),
+            Some(Between::Ours { .. }) => (&self.ours, WRITE),
+        };
         let n = self.lists.len();
         let i = self.next;
         self.next = (self.next + 1) % n;
@@ -873,6 +977,28 @@ impl Rig {
                 return None;
             }
             let list = &own.list;
+            if let Some(Between::Ours { from, to, t }) = what {
+                // The frame of ours, from its two pictures (AMD's frame
+                // read by the program for it, then as it rests).
+                let picture = |p: Picture| match p {
+                    Picture::Before => frame_before.map(|b| &self.slots[b][0]),
+                    Picture::Middle => Some(made_frame),
+                    Picture::Now => Some(real),
+                };
+                let (Some(first), Some(second)) = (picture(from), picture(to)) else { return None };
+                let middle = [from, to].contains(&Picture::Middle);
+                if middle {
+                    list.ResourceBarrier(&[transition(made_frame, WRITE, READ)]);
+                }
+                let made = warp::record_warp(&self.device, list, (first, from), (second, to), t, (flow, render), &self.ours, self.size);
+                if middle {
+                    list.ResourceBarrier(&[transition(made_frame, READ, WRITE)]);
+                }
+                if !made {
+                    let _ = list.Close();
+                    return None;
+                }
+            }
             let mut pre = vec![transition(&back, PRESENT, DEST)];
             if state != READ {
                 pre.push(transition(source, state, READ));
@@ -926,8 +1052,33 @@ impl Rig {
             }
             let swap = self.swap.clone();
             self.vblank.note(&swap, before, qpc(), sync != 0);
+            // The gap since the frame shown before (not over a second: a
+            // load or the title held).
+            if let Some(last) = self.shown_at.replace(before) {
+                let us = (before - last).max(0) as u64 * 1_000_000 / qpc_hz() as u64;
+                if us < 1_000_000 {
+                    GAPS.fetch_add(1, Ordering::Relaxed);
+                    GAP_US.fetch_add(us, Ordering::Relaxed);
+                    GAP_US2.fetch_add(us * us, Ordering::Relaxed);
+                    GAP_MAX_US.fetch_max(us, Ordering::Relaxed);
+                }
+            }
             Some(before)
         }
+    }
+
+    /// Waits (at most `limit`) until the card has run the list of the
+    /// title's frame done at `value` of our queue's fence.
+    fn wait_frame(&self, value: u64, limit: Duration) -> bool {
+        // SAFETY: a fence of ours.
+        if unsafe { self.frames.GetCompletedValue() } >= value {
+            return true;
+        }
+        let started = Instant::now();
+        let done = wait_fence(&self.frames, self.event, value, limit);
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        done
     }
 
     /// Waits (at most `limit`) for the compute fence to reach `value`.
@@ -997,6 +1148,7 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
             loop {
                 if let Some(job) = state.pending.take() {
                     state.current = Some(job.slot);
+                    state.current_before = job.before;
                     break job;
                 }
                 if state.quit {
@@ -1009,6 +1161,116 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
         let half = job.interval / 2;
         let mut made_at = None;
         let mut made_vblank = None;
+        if job.made && (job.shown > 2 || ready_clock()) && pace.steady {
+            // More than one frame between (`3x`, `4x`): the clock ticks a
+            // third or a quarter of the interval; AMD's frame at the
+            // middle tick (`4x`), frames of ours at the others
+            // ([`warp::between`]), the title's frame at the last. A newer
+            // frame waiting cuts no wait short here: the title's frame is
+            // shown two thirds or three quarters of an interval and the
+            // cushion after it came, about when the next one comes, which
+            // waits its turn (its first tick is one after this frame's
+            // last).
+            //
+            // The clock follows the times the card has the frames ready
+            // (the title's frame run, AMD's frame made behind it), not
+            // the times they were handed over: nothing of a frame can be
+            // shown before, and with the first tick a fifth of an interval
+            // after the hand-over the card was often not done (at 25
+            // frames a second rendered, AMD's frame not made in time for
+            // 21 to 36 of 60 frames of ours, and the gaps between presents
+            // 4 to 5 ms off their 10 ms).
+            let interval = duration_of_ticks(job.mean);
+            let middle_ready = (job.middle && job.compute != 0).then(|| rig.wait_compute(job.compute, interval));
+            let frame_ready = rig.wait_frame(job.frame, if middle_ready == Some(true) { Duration::ZERO } else { interval });
+            let ready = qpc();
+            READY.fetch_add(1, Ordering::Relaxed);
+            READY_US.fetch_add((ready - job.arrived).max(0) as u64 * 1_000_000 / qpc_hz() as u64, Ordering::Relaxed);
+            let _ = frame_ready;
+            let k = i64::from(job.shown);
+            let mut tick = (job.mean / k).max(1);
+            if pace.align {
+                let period = rig.vblank.period.max(1);
+                tick = ((tick as f64 / period as f64).round().max(1.0) as i64) * period;
+            }
+            let room = (cushion(pace.catchup, job.shown) * job.mean as f64) as i64;
+            let (at, set) = Steady::place(steady.next, ready, job.mean, room, pace.gain);
+            if set {
+                STEADY_SET.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut shown_last: Option<i64> = None;
+            let mut vblank_last = last_vblank;
+            for i in 1..job.shown {
+                let mut aim = at + i64::from(i - 1) * tick;
+                if let Some(shown) = shown_last {
+                    aim = aim.max(shown + tick / 2);
+                }
+                let mut vblank = None;
+                if pace.align
+                    && let Some(v) = rig.vblank.snap(aim, vblank_last)
+                {
+                    vblank = Some(v);
+                    aim = v - rig.vblank.lead();
+                }
+                if !wait_for_tick(&shared, aim - pace.margin, pace.spin, false) {
+                    // (Told to stop.)
+                    break;
+                }
+                let have_middle = job.middle && middle_ready.unwrap_or(true);
+                let Some(what) = warp::between(i, job.shown, job.before.is_some(), have_middle, !job.middle) else {
+                    DROPPED_LATE.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                if ![0, if matches!(what, Between::Middle) { 2 } else { 1 }].contains(&only()) {
+                    continue;
+                }
+                if let Some(shown) = rig.show(job.slot, Some(what), job.before, job.render, job.ui) {
+                    MADE.fetch_add(1, Ordering::Relaxed);
+                    crate::fgstat::note_shown_frames(1);
+                    PACED.fetch_add(1, Ordering::Relaxed);
+                    PACE_OFF_US.fetch_add((shown - aim).unsigned_abs() * 1_000_000 / qpc_hz() as u64, Ordering::Relaxed);
+                    match what {
+                        Between::Ours { from, to, .. } => {
+                            OURS.fetch_add(1, Ordering::Relaxed);
+                            if job.middle && (from, to) == (Picture::Before, Picture::Now) {
+                                OURS_WITHOUT_MIDDLE.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Between::Middle if 2 * i != job.shown => {
+                            MIDDLE_FOR_OURS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Between::Middle => {}
+                    }
+                    shown_last = Some(shown);
+                    if vblank.is_some() {
+                        vblank_last = vblank;
+                    }
+                }
+            }
+            let mut aim = at + (k - 1) * tick;
+            if let Some(shown) = shown_last {
+                aim = aim.max(shown + tick / 2);
+            }
+            let mut real_vblank = None;
+            if pace.align
+                && let Some(v) = rig.vblank.snap(aim, vblank_last)
+            {
+                real_vblank = Some(v);
+                aim = v - rig.vblank.lead();
+            }
+            wait_for_tick(&shared, aim - pace.margin, pace.spin, false);
+            if ![0, 3].contains(&only()) {
+                // (Looking at the made frames alone.)
+            } else if let Some(shown) = rig.show(job.slot, None, None, job.render, job.ui) {
+                REAL.fetch_add(1, Ordering::Relaxed);
+                crate::fgstat::note_shown_frames(1);
+                last_real = Some(shown);
+                last_vblank = if pace.align { real_vblank.or_else(|| rig.vblank.snap(shown + rig.vblank.lead(), last_vblank)) } else { None };
+            }
+            steady.next = Some(at + k * tick);
+            done(&shared);
+            continue;
+        }
         if job.made && pace.steady {
             // The clock's tick for the made frame, the title's frame a tick
             // after it, the next made frame a tick after that.
@@ -1024,7 +1286,7 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
                 let period = rig.vblank.period.max(1);
                 tick = ((tick as f64 / period as f64).round().max(1.0) as i64) * period;
             }
-            let room = (cushion(pace.catchup) * job.mean as f64) as i64;
+            let room = (cushion(pace.catchup, 2) * job.mean as f64) as i64;
             let (at, set) = Steady::place(steady.next, job.arrived, job.mean, room, pace.gain);
             if set {
                 STEADY_SET.fetch_add(1, Ordering::Relaxed);
@@ -1043,7 +1305,7 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
                 DROPPED_NEWER.fetch_add(1, Ordering::Relaxed);
             } else if !ready {
                 DROPPED_LATE.fetch_add(1, Ordering::Relaxed);
-            } else if let Some(shown) = rig.show(job.slot, true, job.ui) {
+            } else if let Some(shown) = rig.show(job.slot, Some(Between::Middle), None, job.render, job.ui) {
                 MADE.fetch_add(1, Ordering::Relaxed);
                 crate::fgstat::note_shown_frames(1);
                 PACED.fetch_add(1, Ordering::Relaxed);
@@ -1062,15 +1324,14 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
                 aim = v - rig.vblank.lead();
             }
             wait_until(&shared, aim - pace.margin, pace.spin);
-            if let Some(shown) = rig.show(job.slot, false, job.ui) {
+            if let Some(shown) = rig.show(job.slot, None, None, job.render, job.ui) {
                 REAL.fetch_add(1, Ordering::Relaxed);
                 crate::fgstat::note_shown_frames(1);
                 last_real = Some(shown);
                 last_vblank = if pace.align { real_vblank.or_else(|| rig.vblank.snap(shown + rig.vblank.lead(), last_vblank)) } else { None };
             }
             steady.next = Some(at + 2 * tick);
-            lock(&shared.state).current = None;
-            shared.moved.notify_all();
+            done(&shared);
             continue;
         }
         // (Not the steady clock's frame: its tick is set again from the
@@ -1091,7 +1352,7 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
                 DROPPED_NEWER.fetch_add(1, Ordering::Relaxed);
             } else if !ready {
                 DROPPED_LATE.fetch_add(1, Ordering::Relaxed);
-            } else if let Some(at) = rig.show(job.slot, true, job.ui) {
+            } else if let Some(at) = rig.show(job.slot, Some(Between::Middle), None, job.render, job.ui) {
                 MADE.fetch_add(1, Ordering::Relaxed);
                 crate::fgstat::note_shown_frames(1);
                 PACED.fetch_add(1, Ordering::Relaxed);
@@ -1111,7 +1372,7 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
                 DROPPED_LATE.fetch_add(1, Ordering::Relaxed);
             } else if early {
                 DROPPED_EARLY.fetch_add(1, Ordering::Relaxed);
-            } else if let Some(at) = rig.show(job.slot, true, job.ui) {
+            } else if let Some(at) = rig.show(job.slot, Some(Between::Middle), None, job.render, job.ui) {
                 MADE.fetch_add(1, Ordering::Relaxed);
                 crate::fgstat::note_shown_frames(1);
                 made_at = Some(at);
@@ -1134,15 +1395,68 @@ fn present_thread(mut rig: Rig, shared: Arc<Shared>) {
             }
             wait_until(&shared, aim - pace.margin, pace.spin);
         }
-        if let Some(at) = rig.show(job.slot, false, job.ui) {
+        if let Some(at) = rig.show(job.slot, None, None, job.render, job.ui) {
             REAL.fetch_add(1, Ordering::Relaxed);
             crate::fgstat::note_shown_frames(1);
             last_real = Some(at);
             last_vblank = if pace.align { real_vblank.or_else(|| rig.vblank.snap(at + rig.vblank.lead(), last_vblank)) } else { None };
         }
-        lock(&shared.state).current = None;
-        shared.moved.notify_all();
+        done(&shared);
     }
+}
+
+/// The presenting thread has shown its frame: its slots are free again.
+fn done(shared: &Shared) {
+    let mut state = lock(&shared.state);
+    (state.current, state.current_before) = (None, None);
+    drop(state);
+    shared.moved.notify_all();
+}
+
+/// `VICTORY_FRAME_GEN_ONLY` (`3x` and `4x`, for looking at the frames):
+/// `ours` presents the frames of ours alone, `amd` AMD's made frames
+/// alone, `title` the title's alone; the others are made and paced but
+/// not presented, so that a shot of the window is of that kind.
+fn only() -> u8 {
+    static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("VICTORY_FRAME_GEN_ONLY").as_deref() {
+        Ok("ours") => 1,
+        Ok("amd") => 2,
+        Ok("title") => 3,
+        _ => 0,
+    })
+}
+
+/// `2x` dispatched by us is paced as `3x` and `4x` are, by a clock behind
+/// the times the card has the frames ready (the made frame at a tick, the
+/// title's at the next, no wait cut short by a newer frame): at home and
+/// on a discrete card alike its presents are 0.9 ms off their interval
+/// where the pacing before was 2 to 4 ms off, and no fewer are shown.
+/// `VICTORY_FRAME_GEN_READY_CLOCK=0`: `2x` paced as before.
+fn ready_clock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FRAME_GEN_READY_CLOCK").as_deref() != Ok("0");
+        if !on {
+            tracing::info!("frame generation (direct): 2x paced as before, not behind the times the card has the frames ready (VICTORY_FRAME_GEN_READY_CLOCK=0)");
+        }
+        on
+    })
+}
+
+/// `VICTORY_FRAME_GEN_OURS_ALONE=1`: at `3x` and `4x` AMD's frame is not
+/// made at all, and every frame between is ours, from the title's two
+/// frames (for comparing: the cost of AMD's generation against what its
+/// frame adds to the picture).
+fn ours_alone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FRAME_GEN_OURS_ALONE").as_deref() == Ok("1");
+        if on {
+            tracing::info!("frame generation (direct): at 3x and 4x every frame between is ours, AMD's not made (VICTORY_FRAME_GEN_OURS_ALONE=1)");
+        }
+        on
+    })
 }
 
 /// The setting and upscaler frame generation dispatched by us was last
@@ -1210,6 +1524,15 @@ pub(crate) struct Direct {
     since_pause_change: u32,
     /// Frames shown for each of the title's while active.
     shown: u32,
+    /// The size of the slots' flow textures (the depth copies').
+    flow_size: (u32, u32),
+    /// The slot of the title's frame before this one, while its picture
+    /// is whole (none after frame generation went inactive).
+    before_slot: Option<usize>,
+    /// This frame: its flow was recorded ([`warp::record_flow`]); AMD's
+    /// frame is not asked for ([`ours_alone`]).
+    flowed: bool,
+    no_middle: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is plain data, used
@@ -1284,6 +1607,10 @@ impl Direct {
             paused: false,
             since_pause_change: 0,
             shown: 0,
+            flow_size: (0, 0),
+            before_slot: None,
+            flowed: false,
+            no_middle: false,
         })
     }
 
@@ -1325,6 +1652,7 @@ impl Direct {
         }
         self.stop();
         self.last_real = None;
+        self.before_slot = None;
     }
 
     /// Lets the context go (after [`Self::stop`]).
@@ -1356,31 +1684,37 @@ impl Direct {
     /// The textures for frames of `size` in `format`, made (again) if
     /// needed, and the presenting thread started for them. Whether there
     /// are.
-    fn ready(&mut self, size: (u32, u32), format: DXGI_FORMAT) -> bool {
-        if self.slots.len() == SLOTS && (self.size, self.format) == (size, format) && self.thread.is_some() {
+    fn ready(&mut self, size: (u32, u32), format: DXGI_FORMAT, flow_size: (u32, u32)) -> bool {
+        let same = (self.size, self.format, self.flow_size) == (size, format, flow_size);
+        if self.slots.len() == SLOTS && same && self.thread.is_some() {
             return true;
         }
         self.stop();
-        if self.slots.len() != SLOTS || (self.size, self.format) != (size, format) {
+        if self.slots.len() != SLOTS || !same {
             self.slots.clear();
+            self.before_slot = None;
             let Some(ui_format) = ui_format(format).filter(|_| crate::upscale::scalable(format)) else {
                 static ONCE: Once = Once::new();
                 ONCE.call_once(|| tracing::warn!(format = format.0, "frame generation (direct): no filter writes this format; it stays off"));
                 return false;
             };
             for _ in 0..SLOTS {
-                let (Some(real), Some(made), Some(ui)) =
-                    (texture(&self.device, size, format, READ), texture(&self.device, size, format, WRITE), ui_texture(&self.device, size, ui_format))
-                else {
+                let (Some(real), Some(made), Some(ui), Some(flow)) = (
+                    texture(&self.device, size, format, READ),
+                    texture(&self.device, size, format, WRITE),
+                    ui_texture(&self.device, size, ui_format),
+                    texture(&self.device, flow_size, warp::FLOW_FORMAT, READ),
+                ) else {
                     self.slots.clear();
                     return false;
                 };
-                self.slots.push(Slot { real, made, ui, stamp: None });
+                self.slots.push(Slot { real, made, ui, flow, stamp: None });
             }
-            (self.size, self.format, self.ui_format) = (size, format, ui_format);
+            (self.size, self.format, self.ui_format, self.flow_size) = (size, format, ui_format, flow_size);
             tracing::info!(size = ?size, format = format.0, "frame generation (direct): textures for the title's frames, the made frames and the interface");
         }
         let Some(lay) = texture(&self.device, size, format, WRITE) else { return false };
+        let Some(ours) = texture(&self.device, size, format, WRITE) else { return false };
         let lists: windows::core::Result<Vec<OwnList>> = (0..4).map(|_| own_list(&self.device, D3D12_COMMAND_LIST_TYPE_DIRECT)).collect();
         // SAFETY: plain object creation.
         let made = unsafe {
@@ -1399,15 +1733,18 @@ impl Direct {
             device: self.device.clone(),
             queue: self.queue.clone(),
             swap: self.swap.clone(),
-            slots: self.slots.iter().map(|s| [s.real.clone(), s.made.clone(), s.ui.clone()]).collect(),
+            slots: self.slots.iter().map(|s| [s.real.clone(), s.made.clone(), s.ui.clone(), s.flow.clone()]).collect(),
             size,
             lay,
+            ours,
+            shown_at: None,
             lists,
             next: 0,
             fence,
             value: 0,
             event,
             compute: self.compute.as_ref().map(|c| c.fence.clone()),
+            frames: self.fence.clone(),
             vblank: Vblank::new(),
             // SAFETY: a plain query of the swap chain.
             tearing: tearing_wanted()
@@ -1598,18 +1935,32 @@ impl Direct {
             }
         }
         self.on_compute = async_on() && self.compute_queue();
-        if !self.ready(size, format) {
+        // (The flow textures are of the depth copies' size.)
+        let flow_size = self.last.as_ref().map_or((1, 1), |last| {
+            // SAFETY: a live texture.
+            let depth = unsafe { last.depth.GetDesc() };
+            ((depth.Width as u32).max(1), depth.Height.max(1))
+        });
+        if !self.ready(size, format, flow_size) {
             self.deactivate("no textures or presenting thread");
             self.broken = true;
             return None;
         }
-        // A slot neither presented nor waiting to be.
-        // (There is always one: at most one is presented and one waits.
-        // Else the waiting one is given up.)
+        // A slot neither presented nor waiting to be, nor the one of the
+        // frame before either of those or before this one (read by frames
+        // of ours between).
+        // (There is always one: [`SLOTS`]. Else the waiting one is given
+        // up.)
         let handoff = Instant::now();
         let slot = {
             let mut state = lock(&self.shared.state);
-            let busy = [state.current, state.pending.as_ref().map(|j| j.slot)];
+            let busy = [
+                state.current,
+                state.current_before,
+                state.pending.as_ref().map(|j| j.slot),
+                state.pending.as_ref().and_then(|j| j.before),
+                self.before_slot,
+            ];
             match (0..SLOTS).find(|s| !busy.contains(&Some(*s))) {
                 Some(slot) => slot,
                 None => {
@@ -1620,6 +1971,9 @@ impl Direct {
             }
         };
         handoff_took(handoff);
+        if self.before_slot == Some(slot) {
+            self.before_slot = None;
+        }
         self.read_stamp(slot);
         self.frame_id += 1;
         let desc = ConfigureFrameGeneration {
@@ -1647,10 +2001,14 @@ impl Direct {
             return None;
         }
         let asked = multiplier();
-        let shown = asked.min(MOST_SHOWN);
-        if asked > MOST_SHOWN {
+        // More than one frame between: frames of ours about AMD's
+        // ([`warp`]), on the steady clock's ticks; without our programs
+        // or with another pacing, AMD's frame alone.
+        let most = if asked > 2 && steady_pacing() && warp::available(&self.device) { MOST_SHOWN_DIRECT } else { 2 };
+        let shown = asked.min(most);
+        if asked > shown {
             static ONCE: Once = Once::new();
-            ONCE.call_once(|| tracing::warn!("frame generation (direct): {asked}x asked; one frame is made between two of the title's ({MOST_SHOWN}x)"));
+            ONCE.call_once(|| tracing::warn!("frame generation (direct): {asked}x asked; one frame is made between two of the title's ({shown}x: no program for frames of ours, or not the steady pacing)"));
         }
         if !self.active {
             tracing::info!(async_compute = self.on_compute, asked = format_args!("{asked}x"), shown = format_args!("{shown}x"), "frame generation (direct): active");
@@ -1658,6 +2016,11 @@ impl Direct {
             crate::frame::GENERATING.store(shown, Ordering::Relaxed);
             self.active = true;
             self.reset = true;
+        } else if self.shown != shown {
+            // (The setting changed while it runs.)
+            tracing::info!(shown = format_args!("{shown}x"), "frame generation (direct): frames shown for each of the title's");
+            crate::fgstat::set_frame_generation(if self.paused { 1 } else { shown });
+            crate::frame::GENERATING.store(shown, Ordering::Relaxed);
         }
         self.shown = shown;
         let now = qpc();
@@ -1672,6 +2035,7 @@ impl Direct {
         }
         self.auto_pause();
         self.making = shown >= 2 && !self.paused;
+        self.no_middle = shown > 2 && ours_alone();
         if shown >= 2 && self.paused {
             PAUSED.fetch_add(1, Ordering::Relaxed);
         }
@@ -1771,6 +2135,28 @@ impl Direct {
             self.making = false;
             self.fail("the frame's preparation", code);
         }
+        // How the picture moved to this frame, for frames of ours between
+        // (`3x`, `4x`).
+        self.flowed = false;
+        if self.making
+            && self.shown > 2
+            && let Some(last) = self.last.as_ref()
+        {
+            let flow = &self.slots[slot].flow;
+            list.keep(flow);
+            let motion = warp::Motion {
+                render: (last.render.width, last.render.height),
+                scale: last.motion_scale,
+                display_size: last.flags & 1 << 1 != 0,
+                inverted: last.flags & 1 << 3 != 0,
+            };
+            // SAFETY: an open list; our texture, in `READ` between lists.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(flow, READ, WRITE)]);
+                self.flowed = warp::record_flow(&self.device, &list.list, &last.depth, &last.motion, flow, motion);
+                list.list.ResourceBarrier(&[transition(flow, WRITE, READ)]);
+            }
+        }
     }
 
     /// Records the generation of slot `slot`'s made frame into `list` (ours
@@ -1821,7 +2207,7 @@ impl Direct {
     /// texture back in [`READ`]): the generation recorded into it, unless
     /// it runs on the compute queue.
     pub(crate) fn record(&mut self, list: &ID3D12GraphicsCommandList, slot: usize) {
-        if self.making && !self.on_compute && !self.record_generation(list, slot, false, self.ticks) {
+        if self.making && !self.no_middle && !self.on_compute && !self.record_generation(list, slot, false, self.ticks) {
             self.making = false;
         }
     }
@@ -1861,12 +2247,18 @@ impl Direct {
             *stamp = Some((false, self.fenced, ticks));
         }
         let mut compute_at = 0;
-        if self.making && self.on_compute {
+        if self.making && !self.no_middle && self.on_compute {
             compute_at = self.generate_on_compute(slot);
             if compute_at == 0 {
                 self.making = false;
             }
         }
+        // The frame before, for frames of ours between: only with this
+        // frame's flow, and not across a fresh start (the motion is not
+        // from that frame then).
+        let before = self.before_slot.filter(|_| self.flowed && !self.frame_reset);
+        self.before_slot = Some(slot);
+        let render = self.last.as_ref().map_or((0, 0), |last| (last.render.width, last.render.height));
         // The interval to pace by: the running one, less its spread as the
         // pacing weighs it (at most half of it off).
         let mean = f64::from(self.interval_ms);
@@ -1879,6 +2271,11 @@ impl Direct {
             interval: ticks_of_ms(paced),
             mean: ticks_of_ms(mean),
             arrived: qpc(),
+            shown: self.shown,
+            middle: !self.no_middle,
+            before,
+            render,
+            frame: self.fenced,
         };
         // (A queue of one, the newest frame: a frame waiting is replaced,
         // never waited for. With the slot presented, the one waiting and

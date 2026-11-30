@@ -355,29 +355,98 @@ pub fn asked_series_x_upscaler() -> bool {
     std::env::var("VICTORY_SERIES_X_UPSCALER").is_ok_and(|v| v.trim() == "1")
 }
 
+/// `VICTORY_SERIESS_RENDER_SCALE=x` (`1` and `on` too): on a Series S the
+/// FidelityFX path's render size follows `VICTORY_RENDER_SCALE` (the caller
+/// looks at the console). A Series S takes that path by itself and sizes
+/// its scene at a fixed 2/3 of the output there ([`FFX_SIZING`]: 1280x720
+/// for 1920x1080), whatever the render scale setting says.
+pub fn asked_series_s_render_scale() -> bool {
+    std::env::var("VICTORY_SERIESS_RENDER_SCALE").is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("x") || v == "1" || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Whose FidelityFX path is changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfxPath {
+    /// Nobody's.
+    Untouched,
+    /// A Series X is made to take it (`series_x_upscaler`): the renderer
+    /// selection and the path's render size.
+    SeriesX,
+    /// A Series S, which takes it by itself: the path's render size alone,
+    /// and only for a render scale other than its 2/3.
+    SeriesS,
+}
+
+/// The largest scene a Series S's render targets have room for: the size
+/// it renders at by itself for a 1920x1080 output. Its render targets come
+/// from a heap of 297 MB (710 MB on a Series X; +0x1d488a0 picks by the
+/// console, +0x5b056b0 keeps it), and the title stops on an `int3`
+/// (+0x2473e88) when they need more: seen at 1440x810 (scale 0.75 of
+/// 1920x1080), while 960x540 ran.
+pub const SERIES_S_SCENE: (u32, u32) = (1280, 720);
+
+/// Whether a Series S has room for a scene of `scale` of the output
+/// `output` (`None`: the title's own, not known here). A scale up to the
+/// title's 2/3 of any output it has by itself fits; a larger one only when
+/// the output is known, is no larger than 1920x1080, and the scene comes
+/// out no larger than [`SERIES_S_SCENE`] (every target is then no larger
+/// than its counterpart of the size that is known to fit).
+pub fn series_s_scene_fits(scale: f32, output: Option<(u32, u32)>) -> bool {
+    if scale <= TITLE_SCALE {
+        return true;
+    }
+    output.is_some_and(|(w, h)| {
+        w <= 1920 && h <= 1080 && (w as f32 * scale).ceil() as u32 <= SERIES_S_SCENE.0 && (h as f32 * scale).ceil() as u32 <= SERIES_S_SCENE.1
+    })
+}
+
+/// The places changed for `path` at the render scale asked for (`None`:
+/// the title's 2/3), with what goes there. `output`: the output size asked
+/// for (`None`: the title's own).
+pub fn ffx_path_sites(path: FfxPath, render_scale: Option<f32>, output: Option<(u32, u32)>) -> Vec<(&'static Site, Vec<u8>)> {
+    match (path, render_scale) {
+        (FfxPath::SeriesX, scale) => series_x_upscaler_sites(scale.unwrap_or(TITLE_SCALE)),
+        // (The renderer selection stays the title's: a Series S picks the path by itself.)
+        (FfxPath::SeriesS, Some(scale)) if scale != TITLE_SCALE && series_s_scene_fits(scale, output) => {
+            series_x_upscaler_sites(scale).into_iter().filter(|(site, _)| site.at != RENDERER.at).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Applies what the switches ask for; a line each in the log and on
-/// standard output. `series_x_upscaler`: the FidelityFX path on Series X
-/// is asked for and the title is told it is a Series X.
+/// standard output. `ffx`: whose FidelityFX path is changed (asked for,
+/// and the title is told it is that console).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize, series_x_upscaler: bool) {
+pub unsafe fn apply_asked(base: usize, size: usize, ffx: FfxPath) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
+    let output = asked_output();
+    if let Some((w, h)) = output {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
     let render_scale = asked_render_scale();
-    if series_x_upscaler {
+    if let (FfxPath::SeriesS, Some(scale)) = (ffx, render_scale) {
+        if !series_s_scene_fits(scale, output) {
+            tracing::warn!(scale, ?output, "render scale on a Series S left at the title's 2/3: its render targets have no room for a larger scene (a heap of 297 MB there; the Series X profile has 710 MB)");
+            println!("resolution: render scale {scale} left out on a Series S: no room for a scene larger than {}x{} (the title's 2/3 stays; the Series X profile renders larger)", SERIES_S_SCENE.0, SERIES_S_SCENE.1);
+        }
+    }
+    let sites = ffx_path_sites(ffx, render_scale, output);
+    if !sites.is_empty() {
         // All its places as expected, or none written. Its scale is the
         // render scale's; the title's own upscaler's (+0x28f1e7e, inside
         // [`OWN_SCALE`]) is written below, once.
         let scale = render_scale.unwrap_or(TITLE_SCALE);
-        let sites = series_x_upscaler_sites(scale);
         let mut differ: Vec<String> = Vec::new();
         for site in std::iter::once(&FFX_SCALE).chain(sites.iter().map(|(site, _)| *site)) {
             // SAFETY: the caller's promise.
@@ -391,8 +460,8 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_x_upscaler: bool) {
             asked.extend(sites.into_iter().map(|(site, code)| (site, code, value.clone())));
         } else {
             let differ = differ.join(", ");
-            tracing::warn!(differ, "series_x_upscaler: not patched, the title's bytes are not the ones expected (another build?); the title's own upscaler stays");
-            println!("resolution: the FidelityFX path on Series X not patched: not as expected: {differ}");
+            tracing::warn!(differ, ?ffx, "the FidelityFX path: not patched, the title's bytes are not the ones expected (another build?); the title's own sizes stay");
+            println!("resolution: the FidelityFX path ({ffx:?}) not patched: not as expected: {differ}");
         }
     }
     if let Some(s) = render_scale {
@@ -515,6 +584,34 @@ mod tests {
                 assert!(a.at + a.bytes.len() <= b.at || b.at + b.bytes.len() <= a.at, "{} overlaps {}", a.what, b.what);
             }
         }
+    }
+
+    /// A Series S keeps its renderer selection: only the path's sizing is
+    /// changed, and only for a scale that is not its own.
+    #[test]
+    fn the_fidelityfx_path_of_a_series_s() {
+        let hd = Some((1920, 1080));
+        assert!(ffx_path_sites(FfxPath::Untouched, Some(0.5), hd).is_empty());
+        assert!(ffx_path_sites(FfxPath::SeriesS, None, hd).is_empty());
+        assert!(ffx_path_sites(FfxPath::SeriesS, Some(TITLE_SCALE), hd).is_empty());
+        let s = ffx_path_sites(FfxPath::SeriesS, Some(0.5), hd);
+        assert_eq!(s.len(), 3);
+        assert!(s.iter().all(|(site, _)| site.at != RENDERER.at));
+        assert_eq!(s[0].1, ffx_sizing_code(3));
+        assert_eq!(ffx_path_sites(FfxPath::SeriesS, Some(0.6), None).len(), 3, "below 2/3 fits any output");
+        // A larger scene than its own 1280x720 has no room in a Series S's render target heap.
+        assert!(ffx_path_sites(FfxPath::SeriesS, Some(0.75), hd).is_empty());
+        assert!(ffx_path_sites(FfxPath::SeriesS, Some(1.0), hd).is_empty());
+        assert!(ffx_path_sites(FfxPath::SeriesS, Some(1.0), None).is_empty(), "the title's own output is not known here");
+        let small = ffx_path_sites(FfxPath::SeriesS, Some(1.0), Some((1280, 720)));
+        assert_eq!(small[0].1, ffx_sizing_code(0));
+        assert_eq!(ffx_path_sites(FfxPath::SeriesS, Some(0.75), Some((1664, 936))).len(), 3);
+        assert!(ffx_path_sites(FfxPath::SeriesS, Some(0.85), Some((1664, 936))).is_empty());
+        assert!(!series_s_scene_fits(0.75, Some((2560, 1440))) && series_s_scene_fits(0.5, Some((2560, 1440))));
+        // A Series X has the room.
+        assert_eq!(ffx_path_sites(FfxPath::SeriesX, None, hd).len(), 2);
+        assert_eq!(ffx_path_sites(FfxPath::SeriesX, Some(0.5), hd).len(), 4);
+        assert_eq!(ffx_path_sites(FfxPath::SeriesX, Some(1.0), None).len(), 4);
     }
 
     #[test]

@@ -140,14 +140,52 @@ static TIMES: Mutex<Times> = Mutex::new(Times { kept: VecDeque::new(), since: (0
 static PAINTED: Mutex<Option<Arc<Picture>>> = Mutex::new(None);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the overlay is on (read live): `1` compact, `2` full.
+/// Whether the overlay is on (read live): `1` compact, `2` full. Also while
+/// a [`notice`] is shown, whatever the setting.
 pub fn enabled() -> bool {
-    mode() != 0
+    mode() != 0 || noticed().is_some()
 }
 
-/// Whether the overlay is the full one (`perf_graph = full`).
-fn full() -> bool {
-    mode() == 2
+/// How long a [`notice`] stays on the screen.
+const NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(45);
+
+static NOTICE: Mutex<Option<(std::time::Instant, Vec<String>)>> = Mutex::new(None);
+
+/// Shows `lines` in red under the box (alone if the overlay is off) for
+/// [`NOTICE_TIME`]: something wrong the player has to know and the log
+/// alone would not tell them, such as game files that cannot be read. The
+/// first notice of a run is the one shown; later ones are left to the log.
+pub fn notice(lines: &[&str]) {
+    let mut held = NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        *held = Some((std::time::Instant::now(), lines.iter().map(|l| (*l).to_owned()).collect()));
+    }
+}
+
+/// The notice's lines while it is to be shown.
+fn noticed() -> Option<Vec<String>> {
+    let held = NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().filter(|(since, _)| since.elapsed() < NOTICE_TIME).map(|(_, lines)| lines.clone())
+}
+
+/// `canvas` with `lines` in red in a box of their own under it.
+fn with_notice(canvas: Option<Canvas>, lines: &[String]) -> Canvas {
+    let letters = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u32;
+    let (above_w, above_h) = canvas.as_ref().map_or((0, 0), |c| (c.w, c.h));
+    let w = above_w.max(letters * 12 + 16);
+    let box_h = lines.len() as u32 * 20 + 10;
+    let mut c = Canvas { dots: vec![PAPER; (w * (above_h + box_h)) as usize], w, h: above_h + box_h };
+    if let Some(above) = canvas {
+        for (y, row) in above.dots.chunks_exact(above.w as usize).enumerate() {
+            let at = y * w as usize;
+            c.dots[at..at + row.len()].copy_from_slice(row);
+        }
+    }
+    c.border(0, above_h, w, box_h, RED);
+    for (i, line) in lines.iter().enumerate() {
+        c.text(8, above_h + 6 + i as u32 * 20, 2, RED, line);
+    }
+    c
 }
 
 fn mode() -> u64 {
@@ -196,7 +234,16 @@ pub fn refresh(machine: &Machine, width: usize) {
     let Some(figures) = Figures::of(&kept, since) else {
         return;
     };
-    let canvas = if full() { paint(&figures, machine, &kept) } else { paint_compact(&figures, machine, &kept) };
+    let canvas = match mode() {
+        0 => None,
+        2 => Some(paint(&figures, machine, &kept)),
+        _ => Some(paint_compact(&figures, machine, &kept)),
+    };
+    let canvas = match (canvas, noticed()) {
+        (canvas, Some(lines)) => with_notice(canvas, &lines),
+        (Some(canvas), None) => canvas,
+        (None, None) => return,
+    };
     let scale = scale(width);
     let (w, h) = (canvas.w as usize, canvas.h as usize);
     let dots = canvas.dots;
